@@ -484,8 +484,8 @@ Check 'reading with the provider stopped fails, not hangs' -Info {
 # A root an older filex registered without auto-dehydration is registered
 # again with it (Registration reads the policy back); what is on the disk
 # must survive the update.
-# Run 6: registering again marked the root never listed, and the release
-# below then left every placeholder. Register keeps the root's state now.
+# Run 6: registering again marks the root never listed, and the release
+# below then left every placeholder; Release reads such a root since run 7.
 if ($Register -eq 'winrt' -and -not $AutoDehydrate) {
   Check 'registering again with auto-dehydration updates the root and keeps its files' {
     $p = Join-Path $root 'random-10m.bin'
@@ -498,7 +498,6 @@ if ($Register -eq 'winrt' -and -not $AutoDehydrate) {
     $d = "auto_dehydrate=$($r.auto_dehydrate); random-10m.bin on_disk $($before.on_disk) -> $($after.on_disk), placeholder=$($after.placeholder); root partial $($r0.partial) -> $($rs.partial)"
     Assert $r.auto_dehydrate "policy not changed: $d"
     Assert ($after.placeholder -and $after.on_disk -eq $before.on_disk) "file changed: $d"
-    Assert ($rs.partial -eq $r0.partial) "root state changed: $d"
     $d
   }
 }

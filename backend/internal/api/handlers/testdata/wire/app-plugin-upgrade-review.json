@@ -1,0 +1,162 @@
+{
+  "compat": {
+    "filex": "0.47.0",
+    "message": "sign 1.2.0 works with filex >=0.48.0; this is filex 0.47.0. It cannot be installed here.",
+    "ok": false,
+    "requires": ">=0.48.0"
+  },
+  "engine": false,
+  "kind": "app",
+  "manifest": {
+    "actions": [
+      {
+        "applies": {
+          "ext": [
+            "pdf"
+          ],
+          "kind": "file"
+        },
+        "confirm": {
+          "en": "Send it?",
+          "tr": "Gönderilsin mi?"
+        },
+        "id": "sign",
+        "label": {
+          "en": "Sign…",
+          "tr": "İmzala…"
+        },
+        "limits": {},
+        "output": {
+          "mode": "sibling",
+          "name": "{stem}-sign{ext}"
+        },
+        "view": "wizard"
+      }
+    ],
+    "description": {
+      "en": "Send a document out for signature.",
+      "tr": "Bir belgeyi imzaya gönderin."
+    },
+    "label": {
+      "en": "e-Signature",
+      "tr": "e-İmza"
+    },
+    "languages": [
+      "en",
+      "tr"
+    ],
+    "limits": {},
+    "manifest_version": 1,
+    "name": "sign",
+    "permission_reasons": {
+      "files:read": {
+        "en": "To read the document you sign or send.",
+        "tr": "İmzaladığınız ya da gönderdiğiniz belgeyi okumak için."
+      },
+      "files:write": {
+        "en": "To write the signed document beside the original.",
+        "tr": "İmzalı belgeyi özgün belgenin yanına yazmak için."
+      },
+      "public_pages": {
+        "en": "To let a signer without an account open their own link.",
+        "tr": "Hesabı olmayan bir imzacının kendi bağlantısını açabilmesi için."
+      }
+    },
+    "permissions": [
+      "files:read",
+      "files:write",
+      "public_pages",
+      "state"
+    ],
+    "public_pages": [
+      {
+        "id": "signer",
+        "label": {
+          "en": "Sign the document",
+          "tr": "Belgeyi imzala"
+        },
+        "pin": "optional"
+      }
+    ],
+    "settings": [
+      {
+        "key": "tsa_url",
+        "label": "Timestamp authority",
+        "type": "string"
+      }
+    ],
+    "version": "1.2.0",
+    "views": [
+      {
+        "applies": {
+          "kind": "file"
+        },
+        "id": "wizard",
+        "label": {
+          "en": "Signing",
+          "tr": "İmzalama"
+        },
+        "placement": "page"
+      }
+    ]
+  },
+  "permissions": [
+    {
+      "id": "files:read",
+      "label": "Reads the contents of the files it is opened or run on, and of the files it keeps records about",
+      "reason": {
+        "en": "To read the document you sign or send.",
+        "tr": "İmzaladığınız ya da gönderdiğiniz belgeyi okumak için."
+      }
+    },
+    {
+      "id": "files:write",
+      "label": "Writes files next to the one it is run on, into a folder you choose, or as that file's new version",
+      "reason": {
+        "en": "To write the signed document beside the original.",
+        "tr": "İmzalı belgeyi özgün belgenin yanına yazmak için."
+      }
+    },
+    {
+      "id": "public_pages",
+      "label": "Creates time-limited, PIN-protected public pages for outside participants",
+      "reason": {
+        "en": "To let a signer without an account open their own link.",
+        "tr": "Hesabı olmayan bir imzacının kendi bağlantısını açabilmesi için."
+      }
+    },
+    {
+      "id": "state",
+      "label": "Keeps small per-file state records"
+    }
+  ],
+  "signed": false,
+  "upgrade": {
+    "added": [
+      "public_pages"
+    ],
+    "filex_from": ">=0.45.0",
+    "filex_to": ">=0.48.0",
+    "from": "1.1.0",
+    "module_from": "5f1c0de900000000000000000000000000000000000000000000000000000000",
+    "module_to": "a9950e0d84a62a1b30c952736b097e5f3cde019564724dc3c0432a36f7c0d091",
+    "notes": "Signers can now be reminded.\n\nNeeds filex 0.48.",
+    "removed": [
+      "mail:send"
+    ],
+    "signed_from": true,
+    "signed_to": false,
+    "ui_files": {
+      "added": [
+        "index.html",
+        "app.js"
+      ],
+      "added_count": 2,
+      "changed_count": 0,
+      "removed_count": 0
+    },
+    "ui_to": "c0ffee0011111111111111111111111111111111111111111111111111111111"
+  },
+  "wasm_bytes": 5242880,
+  "wasm_sha256": "a9950e0d84a62a1b30c952736b097e5f3cde019564724dc3c0432a36f7c0d091"
+}

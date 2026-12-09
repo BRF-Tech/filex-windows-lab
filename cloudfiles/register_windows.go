@@ -144,23 +144,12 @@ func buffer(b []byte) (*streams.IBuffer, error) {
 // same id). The folder must exist, be on NTFS and not be under %TEMP%.
 //
 // Registering again over a root Windows had listed in full marks the root
-// as never listed (lab run 6): Release would then leave every placeholder
-// under it, and Windows would ask for the root's listing again. The root
-// keeps the state it had.
+// as never listed, and marking it listed again right after does not hold
+// (lab runs 6 and 7). Nothing is lost: the next listing of the root asks
+// the provider again (what is already there stays), and Release reads such
+// a root (lab run 7).
 func Register(r SyncRoot) error {
-	return bounded(OpLimit, "register "+r.ID, func() error {
-		before, berr := getState(r.Path)
-		if err := register(r); err != nil {
-			return err
-		}
-		if berr != nil || !before.Placeholder || before.Partial {
-			return nil
-		}
-		if after, err := getState(r.Path); err == nil && after.Partial {
-			return UpdatePlaceholder(r.Path, Placeholder{}, UpdateOptions{KeepMetadata: true, Populated: true})
-		}
-		return nil
-	})
+	return bounded(OpLimit, "register "+r.ID, func() error { return register(r) })
 }
 
 func register(r SyncRoot) error {
