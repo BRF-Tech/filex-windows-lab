@@ -153,6 +153,22 @@ $serverEnv = @{
   FILEX_DEFAULT_STORAGE_DRIVER = 'local'; FILEX_DEFAULT_STORAGE_NAME = 'files'; FILEX_DEFAULT_STORAGE_PATH = $storeDir
 }
 Check 'runner' -Info { $os = Get-CimInstance Win32_OperatingSystem; $v = try { "$(Fx --version)".Trim() } catch { '?' }; "$($os.Caption) $($os.Version) $env:PROCESSOR_ARCHITECTURE auto-dehydration=$Auto; $v" }
+
+# WinRT calls one after another, each on a thread of its own, as `sync add`
+# makes them (look the root up, register it): without holding the process's
+# MTA, COM tears the apartment down between them and the next call can be
+# refused with CO_E_SERVER_STOPPING (#432). Red first (the old way), then
+# what filex does.
+$stressRoot = Join-Path $Base 'stress'
+New-Item -ItemType Directory -Force -Path $stressRoot | Out-Null
+foreach ($keep in 'false', 'true') {
+  $label = if ($keep -eq 'true') { 'the MTA held (filex)' } else { 'the MTA not held (before the fix)' }
+  Check "WinRT look-up + register, 40 rounds, $label" -Info:($keep -eq 'false') {
+    $r = Cf winrt-stress -id "cfspike!$sid!stress" -root $stressRoot -n 40 "-keep-mta=$keep" | Out-String | ConvertFrom-Json
+    if ($keep -eq 'true') { Assert ($r.failed -eq 0) "$($r.failed) of $($r.rounds) failed; $($r.first_error)" }
+    "$($r.failed) of $($r.rounds) failed in $($r.ms) ms$(if ($r.first_error) { "; $($r.first_error)" })"
+  }
+}
 Check 'filex serve starts (SQLite, a local storage)' {
   foreach ($k in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $serverEnv[$k]) }
   try {

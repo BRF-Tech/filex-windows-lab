@@ -66,6 +66,40 @@ func run(cmd string, args []string) error {
 			return cloudfiles.Unregister(*id)
 		}
 
+	case "winrt-stress":
+		// What odRegister does - look the root up, then register it - again
+		// and again, each WinRT call on a thread of its own (#432).
+		id := fs.String("id", "", "sync root id")
+		root := fs.String("root", "", "sync root folder")
+		n := fs.Int("n", 60, "rounds")
+		keep := fs.Bool("keep-mta", true, "hold the process's MTA, as filex does")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		cloudfiles.KeepMTA = *keep
+		r := cloudfiles.SyncRoot{ID: *id, Path: *root, DisplayName: "cfspike stress", Version: "1"}
+		failed, first := 0, ""
+		start := time.Now()
+		for i := 0; i < *n; i++ {
+			_, _, err := cloudfiles.Registration(*id)
+			if err == nil {
+				err = cloudfiles.Register(r)
+			}
+			if err != nil {
+				failed++
+				if first == "" {
+					first = fmt.Sprintf("round %d: %v", i+1, err)
+				}
+			}
+		}
+		unreg := ""
+		if err := cloudfiles.Unregister(*id); err != nil {
+			unreg = err.Error()
+		}
+		printJSON(map[string]any{"rounds": *n, "keep_mta": *keep, "failed": failed, "first_error": first,
+			"ms": time.Since(start).Milliseconds(), "unregister_error": unreg})
+		return nil
+
 	case "serve":
 		root := fs.String("root", "", "sync root folder (registered)")
 		src := fs.String("src", "", "the folder that plays the server")

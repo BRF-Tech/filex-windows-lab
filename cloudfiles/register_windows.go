@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
 	"github.com/saltosystems/winrt-go/windows/foundation"
 	"github.com/saltosystems/winrt-go/windows/storage/streams"
+	"golang.org/x/sys/windows"
 
 	"github.com/BRF-Tech/filex-windows-lab/cloudfiles/internal/winrt/storage"
 	"github.com/BRF-Tech/filex-windows-lab/cloudfiles/internal/winrt/storage/provider"
@@ -30,6 +32,7 @@ const roInitMultithreaded = 1
 // apartment. The thread is never unlocked, so it ends with the goroutine
 // and takes its COM state with it.
 func withWinRT(fn func() error) (err error) {
+	holdMTA()
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -48,6 +51,33 @@ func withWinRT(fn func() error) (err error) {
 		done <- fn()
 	}()
 	return <-done
+}
+
+var mtaOnce sync.Once
+
+// holdMTA keeps the process's multithreaded apartment for the life of the
+// process. Each withWinRT call joins the MTA on a thread of its own, and the
+// thread ends with the call; when it was the only MTA thread, COM tears the
+// apartment down as it ends, and a call starting on the next thread at that
+// moment is refused with CO_E_SERVER_STOPPING ("Object server is stopping
+// when OLE service contacts it"). odRegister looks the root up and
+// registers it right after, so `filex sync add --on-demand` failed that way
+// in two of four lab jobs (lab run 48268374051, #432).
+// CoIncrementMTAUsage (Windows 8 and later) is Microsoft's answer to
+// exactly this: the apartment stays while no MTA thread runs. The cookie is
+// never given back.
+func holdMTA() {
+	mtaOnce.Do(func() {
+		if !KeepMTA {
+			return
+		}
+		p := windows.NewLazySystemDLL("ole32.dll").NewProc("CoIncrementMTAUsage")
+		if p.Find() != nil {
+			return
+		}
+		var cookie uintptr
+		_, _, _ = p.Call(uintptr(unsafe.Pointer(&cookie)))
+	})
 }
 
 // Supported reports nil when this Windows can host a sync root.

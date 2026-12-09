@@ -9,6 +9,7 @@
 //	cfspike register   -id ID -root DIR -name NAME [-low]
 //	cfspike registered -id ID
 //	cfspike unregister -id ID [-root DIR -low]
+//	cfspike winrt-stress -id ID -root DIR [-n N] [-keep-mta=false]
 //	cfspike serve      -root DIR -src DIR [-populate one|batch|create] [-ready FILE] [-stop FILE] [-log FILE] [-delay DUR] [-for DUR]
 //	cfspike state      PATH...
 //	cfspike hydrate|dehydrate|pin|unpin PATH
@@ -24,7 +25,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: cfspike info|register|registered|unregister|serve|state|hydrate|dehydrate|pin|unpin|insync|create ...")
+		fmt.Fprintln(os.Stderr, "usage: cfspike info|register|registered|unregister|winrt-stress|serve|state|hydrate|dehydrate|pin|unpin|insync|create ...")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1], os.Args[2:]); err != nil {
