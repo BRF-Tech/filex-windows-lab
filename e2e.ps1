@@ -161,13 +161,39 @@ Check 'runner' -Info { $os = Get-CimInstance Win32_OperatingSystem; $v = try { "
 # what filex does.
 $stressRoot = Join-Path $Base 'stress'
 New-Item -ItemType Directory -Force -Path $stressRoot | Out-Null
-foreach ($keep in 'false', 'true') {
-  $label = if ($keep -eq 'true') { 'the MTA held (filex)' } else { 'the MTA not held (before the fix)' }
-  Check "WinRT look-up + register, 40 rounds, $label" -Info:($keep -eq 'false') {
-    $r = Cf winrt-stress -id "cfspike!$sid!stress" -root $stressRoot -n 40 "-keep-mta=$keep" | Out-String | ConvertFrom-Json
-    if ($keep -eq 'true') { Assert ($r.failed -eq 0) "$($r.failed) of $($r.rounds) failed; $($r.first_error)" }
-    "$($r.failed) of $($r.rounds) failed in $($r.ms) ms$(if ($r.first_error) { "; $($r.first_error)" })"
+# Each pair of checks runs the way cloudfiles made WinRT calls before #432
+# (CFSPIKE_WINRT=per-call: a thread of its own per call, ending with it, no
+# apartment hold) and then the way filex makes them now.
+function CfExit([object[]]$ArgList) {
+  try { [void](Run $Cfspike $ArgList 60); return 0 } catch {
+    if ("$($_.Exception.Message)" -match ' exited (-?\d+)') { return [int64]$Matches[1] }
+    throw
   }
+}
+foreach ($mode in 'per-call', 'filex') {
+  $label = if ($mode -eq 'filex') { 'kept threads, the MTA held (filex)' } else { 'a thread per call (before the fix)' }
+  $env:CFSPIKE_WINRT = if ($mode -eq 'per-call') { 'per-call' } else { $null }
+  try {
+    Check "WinRT look-up + register, 40 rounds in one process, $label" -Info:($mode -eq 'per-call') {
+      $r = Cf winrt-stress -id "cfspike!$sid!stress" -root $stressRoot -n 40 | Out-String | ConvertFrom-Json
+      if ($mode -eq 'filex') { Assert ($r.failed -eq 0) "$($r.failed) of $($r.rounds) failed; $($r.first_error)" }
+      "$($r.failed) of $($r.rounds) failed in $($r.ms) ms$(if ($r.first_error) { "; $($r.first_error)" })"
+    }
+    Check "register + unregister, 25 times, each in a process of its own, $label" -Info:($mode -eq 'per-call') {
+      $codes = @{}
+      $left = 0
+      for ($i = 0; $i -lt 25; $i++) {
+        foreach ($cmd in @(@('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'), @('unregister', '-id', "cfspike!$sid!stress"))) {
+          $c = CfExit $cmd
+          if ($c -ne 0) { $codes["$($cmd[0]) $('0x{0:X8}' -f ([int64]$c -band 0xFFFFFFFF))"] += 1 }
+        }
+        if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { $left++ }
+      }
+      $said = ($codes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', '
+      if ($mode -eq 'filex') { Assert ($codes.Count -eq 0) "non-zero exits: $said" }
+      "$(if ($said) { $said } else { 'every exit 0' }); still registered after $left of 25 unregisters"
+    }
+  } finally { $env:CFSPIKE_WINRT = $null }
 }
 Check 'filex serve starts (SQLite, a local storage)' {
   foreach ($k in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $serverEnv[$k]) }
