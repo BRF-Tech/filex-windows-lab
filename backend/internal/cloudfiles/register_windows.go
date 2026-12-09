@@ -28,81 +28,11 @@ import (
 
 const roInitMultithreaded = 1
 
-// withWinRT runs fn on an OS thread in the multithreaded apartment: one of
-// a few threads kept for WinRT calls (winrtWorker), so no thread ends right
-// after a call. A thread that ended with its call was still in COM's
-// thread clean-up when the program went on and exited: on arm64 the
-// process then died with 0xC0000409 after Unregister had done its work
-// (lab runs 48264098986 and 48270172225, cfspike unregister; `filex sync
-// remove` and the NSIS uninstaller run the same call and read the exit
-// code), and while it was the only MTA thread the next call could be
-// refused with CO_E_SERVER_STOPPING (see holdMTA).
-func withWinRT(fn func() error) error {
+// withWinRT runs fn on an OS thread of its own in the multithreaded
+// apartment. The thread is never unlocked, so it ends with the goroutine
+// and takes its COM state with it.
+func withWinRT(fn func() error) (err error) {
 	holdMTA()
-	if !ReuseWinRTThreads {
-		return withWinRTThreadOfItsOwn(fn)
-	}
-	var w *winrtWorker
-	select {
-	case w = <-idleWorkers:
-	default:
-		var err error
-		if w, err = newWinRTWorker(); err != nil {
-			return err
-		}
-	}
-	done := make(chan error, 1)
-	w.jobs <- func() {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- fmt.Errorf("cloudfiles: WinRT call panicked: %v", r)
-			}
-		}()
-		done <- fn()
-	}
-	err := <-done
-	select {
-	case idleWorkers <- w:
-	default:
-		close(w.jobs) // more idle threads than calls ever need at once
-	}
-	return err
-}
-
-// winrtWorker is an OS thread in the MTA that runs WinRT calls one at a
-// time. A call that never returns keeps its thread; the next call takes
-// another (bounded gives up on the stuck one).
-type winrtWorker struct{ jobs chan func() }
-
-var idleWorkers = make(chan *winrtWorker, 4)
-
-func newWinRTWorker() (*winrtWorker, error) {
-	w := &winrtWorker{jobs: make(chan func())}
-	ready := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
-		if err := ole.RoInitialize(roInitMultithreaded); err != nil {
-			var oe *ole.OleError
-			if !errors.As(err, &oe) || oe.Code() != 1 { // S_FALSE: already initialised
-				ready <- fmt.Errorf("cloudfiles: RoInitialize: %w", err)
-				return
-			}
-		}
-		ready <- nil
-		for job := range w.jobs {
-			job()
-		}
-	}()
-	if err := <-ready; err != nil {
-		return nil, err
-	}
-	return w, nil
-}
-
-// withWinRTThreadOfItsOwn is how withWinRT worked before (#432): an OS
-// thread of its own that ends with the call. The lab runs it to show what
-// the worker threads fix (cfspike, CFSPIKE_WINRT=per-call).
-func withWinRTThreadOfItsOwn(fn func() error) (err error) {
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -126,17 +56,16 @@ func withWinRTThreadOfItsOwn(fn func() error) (err error) {
 var mtaOnce sync.Once
 
 // holdMTA keeps the process's multithreaded apartment for the life of the
-// process. When withWinRT ran each call on a thread of its own that ended
-// with the call, and that was the only MTA thread, COM tore the apartment
-// down as it ended, and a call starting on the next thread at that moment
-// was refused with CO_E_SERVER_STOPPING ("Object server is stopping when
-// OLE service contacts it"). odRegister looks the root up and registers it
-// right after, so `filex sync add --on-demand` failed that way in two of
-// four lab jobs (lab run 48268374051, #432). The kept worker threads stay
-// in the apartment; this hold covers the moment none is left (a worker
-// ends when more are idle than needed). CoIncrementMTAUsage (Windows 8 and
-// later) is Microsoft's answer to exactly this: the apartment stays while
-// no MTA thread runs. The cookie is never given back.
+// process. Each withWinRT call joins the MTA on a thread of its own, and the
+// thread ends with the call; when it was the only MTA thread, COM tears the
+// apartment down as it ends, and a call starting on the next thread at that
+// moment is refused with CO_E_SERVER_STOPPING ("Object server is stopping
+// when OLE service contacts it"). odRegister looks the root up and
+// registers it right after, so `filex sync add --on-demand` failed that way
+// in two of four lab jobs (lab run 48268374051, #432).
+// CoIncrementMTAUsage (Windows 8 and later) is Microsoft's answer to
+// exactly this: the apartment stays while no MTA thread runs. The cookie is
+// never given back.
 func holdMTA() {
 	mtaOnce.Do(func() {
 		if !KeepMTA {

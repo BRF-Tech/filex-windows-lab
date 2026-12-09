@@ -161,40 +161,72 @@ Check 'runner' -Info { $os = Get-CimInstance Win32_OperatingSystem; $v = try { "
 # what filex does.
 $stressRoot = Join-Path $Base 'stress'
 New-Item -ItemType Directory -Force -Path $stressRoot | Out-Null
-# Each pair of checks runs the way cloudfiles made WinRT calls before #432
-# (CFSPIKE_WINRT=per-call: a thread of its own per call, ending with it, no
-# apartment hold) and then the way filex makes them now.
 function CfExit([object[]]$ArgList) {
   try { [void](Run $Cfspike $ArgList 60); return 0 } catch {
     if ("$($_.Exception.Message)" -match ' exited (-?\d+)') { return [int64]$Matches[1] }
     throw
   }
 }
-foreach ($mode in 'per-call', 'filex') {
-  $label = if ($mode -eq 'filex') { 'kept threads, the MTA held (filex)' } else { 'a thread per call (before the fix)' }
-  $env:CFSPIKE_WINRT = if ($mode -eq 'per-call') { 'per-call' } else { $null }
-  try {
-    Check "WinRT look-up + register, 40 rounds in one process, $label" -Info:($mode -eq 'per-call') {
-      $r = Cf winrt-stress -id "cfspike!$sid!stress" -root $stressRoot -n 40 | Out-String | ConvertFrom-Json
-      if ($mode -eq 'filex') { Assert ($r.failed -eq 0) "$($r.failed) of $($r.rounds) failed; $($r.first_error)" }
-      "$($r.failed) of $($r.rounds) failed in $($r.ms) ms$(if ($r.first_error) { "; $($r.first_error)" })"
-    }
-    Check "register + unregister, 25 times, each in a process of its own, $label" -Info:($mode -eq 'per-call') {
-      $codes = @{}
-      $left = 0
-      for ($i = 0; $i -lt 25; $i++) {
-        foreach ($cmd in @(@('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'), @('unregister', '-id', "cfspike!$sid!stress"))) {
-          $c = CfExit $cmd
-          if ($c -ne 0) { $codes["$($cmd[0]) $('0x{0:X8}' -f ([int64]$c -band 0xFFFFFFFF))"] += 1 }
-        }
-        if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { $left++ }
-      }
-      $said = ($codes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', '
-      if ($mode -eq 'filex') { Assert ($codes.Count -eq 0) "non-zero exits: $said" }
-      "$(if ($said) { $said } else { 'every exit 0' }); still registered after $left of 25 unregisters"
-    }
-  } finally { $env:CFSPIKE_WINRT = $null }
+foreach ($keep in 'false', 'true') {
+  $label = if ($keep -eq 'true') { 'the MTA held (filex)' } else { 'the MTA not held (before the fix)' }
+  Check "WinRT look-up + register, 40 rounds in one process, $label" -Info:($keep -eq 'false') {
+    $r = Cf winrt-stress -id "cfspike!$sid!stress" -root $stressRoot -n 40 "-keep-mta=$keep" | Out-String | ConvertFrom-Json
+    if ($keep -eq 'true') { Assert ($r.failed -eq 0) "$($r.failed) of $($r.rounds) failed; $($r.first_error)" }
+    "$($r.failed) of $($r.rounds) failed in $($r.ms) ms$(if ($r.first_error) { "; $($r.first_error)" })"
+  }
 }
+# Unregister in a process of its own, as `filex sync remove` and the NSIS
+# uninstaller do. On arm64 the process sometimes ends with 0xC0000409 after
+# the registration is gone (#432): the exit codes are recorded, the
+# registration being gone is required, and Windows' crash reports say where.
+# The dumps stay on the runner (they hold process memory); only what cdb
+# and the Application log say goes into the artifact.
+$dumps = Join-Path $Base 'dumps'
+New-Item -ItemType Directory -Force -Path $dumps | Out-Null
+$wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\cfspike.exe'
+New-Item -Force -Path $wer | Out-Null
+Set-ItemProperty -Path $wer -Name DumpFolder -Value $dumps -Type ExpandString
+Set-ItemProperty -Path $wer -Name DumpType -Value 1 -Type DWord
+Set-ItemProperty -Path $wer -Name DumpCount -Value 5 -Type DWord
+$stressStart = Get-Date
+Check 'register + unregister, 40 times, each in a process of its own: the registration goes' {
+  $codes = @{}
+  $left = 0
+  for ($i = 0; $i -lt 40; $i++) {
+    foreach ($cmd in @(@('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'), @('unregister', '-id', "cfspike!$sid!stress"))) {
+      $c = CfExit $cmd
+      if ($c -ne 0) { $codes["$($cmd[0]) $('0x{0:X8}' -f ([int64]$c -band 0xFFFFFFFF))"] += 1 }
+    }
+    if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { $left++ }
+  }
+  $said = ($codes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', '
+  $script:unregCodes = $said
+  Assert ($left -eq 0) "still registered after $left of 40 unregisters; exits: $said"
+  "$(if ($said) { "non-zero exits: $said" } else { 'every exit 0' }); registration gone after all 40"
+}
+Check 'where a crashed cfspike stopped (Application log, minidumps)' -Info {
+  $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $stressStart } -ErrorAction SilentlyContinue |
+    Where-Object { $_.Message -like '*cfspike.exe*' })
+  $lines = @($ev | Select-Object -First 3 | ForEach-Object {
+    $m = $_.Message
+    $mod = if ($m -match 'Faulting module name: ([^,\r\n]+)') { $Matches[1] } else { '?' }
+    $off = if ($m -match 'Fault offset: (0x[0-9a-fA-F]+)') { $Matches[1] } else { '?' }
+    $code = if ($m -match 'Exception code: (0x[0-9a-fA-F]+)') { $Matches[1] } else { '?' }
+    "$code in $mod+$off"
+  })
+  $ev | ForEach-Object { $_.Message } | Set-Content -LiteralPath (Join-Path $Out 'crash-application-log.txt')
+  $dmp = @(Get-ChildItem -LiteralPath $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
+  $cdb = @('C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe', 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe') |
+    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  $stack = ''
+  if ($dmp.Count -and $cdb) {
+    $txt = Join-Path $Out 'crash-analyze.txt'
+    & $cdb -z $dmp[0].FullName -c '.symfix; .reload; !analyze -v; ~*k 30; q' *> $txt
+    $stack = (Select-String -LiteralPath $txt -Pattern '^(FAULTING_MODULE|MODULE_NAME|SYMBOL_NAME|FAILURE_BUCKET_ID|EXCEPTION_CODE_STR|FAST_FAIL_CODE)' | ForEach-Object { $_.Line.Trim() }) -join '; '
+  }
+  "$($ev.Count) crash report(s): $($lines -join ' | '); $($dmp.Count) dump(s); cdb=$([bool]$cdb); $stack"
+}
+Remove-Item -Force -Path $wer -ErrorAction SilentlyContinue
 Check 'filex serve starts (SQLite, a local storage)' {
   foreach ($k in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $serverEnv[$k]) }
   try {

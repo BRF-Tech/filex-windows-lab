@@ -21,20 +21,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-
-	"github.com/BRF-Tech/filex-windows-lab/cloudfiles"
 )
 
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: cfspike info|register|registered|unregister|winrt-stress|serve|state|hydrate|dehydrate|pin|unpin|insync|create ...")
 		os.Exit(2)
-	}
-	if os.Getenv("CFSPIKE_WINRT") == "per-call" {
-		// How cloudfiles made WinRT calls before #432: a thread of its own
-		// per call, ending with it, and no apartment hold.
-		cloudfiles.ReuseWinRTThreads = false
-		cloudfiles.KeepMTA = false
 	}
 	if err := run(os.Args[1], os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "cfspike:", err)

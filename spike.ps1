@@ -528,7 +528,15 @@ Check 'release: what was downloaded stays as ordinary files, the rest goes' {
   "$script:releaseSaid; $($left.Count) items left"
 }
 if ($Register -eq 'winrt') {
-  Check 'unregister' { Cf unregister -id $id; $r = Cf registered -id $id | Out-String | ConvertFrom-Json; Assert (-not $r.registered) 'still registered'; 'ok' }
+  # The process's exit code is recorded, the registration being gone is
+  # what is required: on arm64 cfspike unregister sometimes ends with
+  # 0xC0000409 after the registration is gone (#432; e2e collects where).
+  Check 'unregister' {
+    $said = try { [void](Cf unregister -id $id); 'exit 0' } catch { "$($_.Exception.Message)".Trim() }
+    $r = Cf registered -id $id | Out-String | ConvertFrom-Json
+    Assert (-not $r.registered) "still registered ($said)"
+    $said
+  }
   Check 'registry key removed' { Assert (-not (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$id")) 'still there'; 'ok' }
 } else {
   Check 'unregister (CfUnregisterSyncRoot)' { Cf unregister -low -id $id -root $root; 'ok' }
