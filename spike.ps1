@@ -1,0 +1,313 @@
+# The Files On-Demand spike's checks (filex Roadmap #431), run by
+# .github/workflows/spike.yml on a GitHub Windows runner. cfspike serves a
+# local "server" folder into a sync root; this script plays the user from
+# other processes (PowerShell, attrib, Shell.Application, Explorer) and
+# records one line per check. Required checks fail the job; "info" checks
+# record what the platform did without failing it.
+param(
+  [Parameter(Mandatory)] [string]$Exe,
+  [ValidateSet('one', 'batch', 'create')] [string]$Populate = 'one',
+  [ValidateSet('winrt', 'low')] [string]$Register = 'winrt',
+  [string]$Base = (Join-Path $env:GITHUB_WORKSPACE 'cfspike'),
+  [string]$Out = (Join-Path $env:GITHUB_WORKSPACE 'out')
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3
+
+$root = Join-Path $Base 'root'
+$src = Join-Path $Base 'src'
+$outside = Join-Path $Base 'outside'
+foreach ($d in $root, $src, $outside, $Out) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+$log = Join-Path $Out 'serve.jsonl'
+$ready = Join-Path $Out 'serve.ready'
+$stop = Join-Path $Out 'serve.stop'
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$id = "cfspike!$sid!lab"
+$results = [System.Collections.Generic.List[object]]::new()
+
+function Check([string]$Name, [scriptblock]$Body, [switch]$Info) {
+  $t = [System.Diagnostics.Stopwatch]::StartNew()
+  try {
+    $detail = (& $Body) -join ' '
+    $results.Add([pscustomobject]@{ name = $Name; ok = $true; required = -not $Info; ms = $t.ElapsedMilliseconds; detail = "$detail" })
+    Write-Host "PASS  $Name  $detail"
+  } catch {
+    $results.Add([pscustomobject]@{ name = $Name; ok = $false; required = -not $Info; ms = $t.ElapsedMilliseconds; detail = $_.Exception.Message })
+    $tag = if ($Info) { 'INFO' } else { 'FAIL' }
+    Write-Host "$tag  $Name  $($_.Exception.Message)"
+  }
+  # Written after every check: a check that hangs until the job's timeout
+  # still leaves the ones before it on record.
+  $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Out "results-$Populate-$Register.json")
+}
+function Assert([bool]$Cond, [string]$Msg) { if (-not $Cond) { throw $Msg } }
+function WaitUntil([scriptblock]$Cond, [int]$Seconds = 10) {
+  $end = (Get-Date).AddSeconds($Seconds)
+  while ((Get-Date) -lt $end) { if (& $Cond) { return $true }; Start-Sleep -Milliseconds 200 }
+  return [bool](& $Cond)
+}
+function Cf { & $Exe @args; if ($LASTEXITCODE -ne 0) { throw "cfspike $($args -join ' ') exited $LASTEXITCODE" } }
+function State([string]$Path) { (Cf state $Path | Out-String | ConvertFrom-Json)[0] }
+function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+function Events([string]$Name) {
+  if (-not (Test-Path $log)) { return @() }
+  @(Get-Content $log | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq $Name })
+}
+function RandomFile([string]$Path, [long]$Size, [int]$Seed) {
+  $rng = [System.Random]::new($Seed)
+  $buf = [byte[]]::new($Size)
+  $rng.NextBytes($buf)
+  [System.IO.File]::WriteAllBytes($Path, $buf)
+}
+function StartServe([string[]]$Extra = @()) {
+  Remove-Item -Force -ErrorAction SilentlyContinue $ready, $stop
+  $a = @('serve', '-root', $root, '-src', $src, '-populate', $Populate, '-ready', $ready, '-stop', $stop, '-log', $log, '-for', '20m') + $Extra
+  $p = Start-Process -FilePath $Exe -ArgumentList $a -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Out 'serve.stdout') -RedirectStandardError (Join-Path $Out "serve.$([guid]::NewGuid().ToString('N').Substring(0,6)).stderr")
+  if (-not (WaitUntil { Test-Path $ready } 60)) { throw 'cfspike serve did not connect within 60 s' }
+  return $p
+}
+function StopServe($p) {
+  New-Item -ItemType File -Force -Path $stop | Out-Null
+  if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'cfspike serve did not stop within 30 s' }
+  return $p.ExitCode
+}
+
+# ---- the "server" ---------------------------------------------------------
+$uni = "`u{00DC}n`u{00EF}c`u{00F6}d`u{00E9} `u{011F}`u{00FC}`u{015F}i`u{00F6}`u{00E7}.txt"
+Set-Content -LiteralPath (Join-Path $src 'hello.txt') -Value 'hello from the server' -NoNewline
+New-Item -ItemType File -Force -Path (Join-Path $src 'empty.bin') | Out-Null
+RandomFile (Join-Path $src 'random-10m.bin') (10MB + 123) 1
+RandomFile (Join-Path $src 'big-64m.bin') 64MB 2
+RandomFile (Join-Path $src 'cancel-8m.bin') 8MB 3
+New-Item -ItemType Directory -Force -Path (Join-Path $src 'docs\nested'), (Join-Path $src 'emptydir'), (Join-Path $src 'many'), (Join-Path $src 'dir-to-delete') | Out-Null
+Set-Content -LiteralPath (Join-Path $src 'docs\a.txt') -Value 'a' -NoNewline
+Set-Content -LiteralPath (Join-Path $src 'docs\b.txt') -Value 'b' -NoNewline
+Set-Content -LiteralPath (Join-Path $src 'docs\nested\deep.txt') -Value 'deep' -NoNewline
+Set-Content -LiteralPath (Join-Path $src $uni) -Value 'unicode' -NoNewline
+foreach ($n in 'rename-me.txt', 'delete-me.txt', 'move-out.txt', 'move-in.txt', 'edit-me.txt', 'dir-to-delete\inside.txt') {
+  Set-Content -LiteralPath (Join-Path $src $n) -Value $n -NoNewline
+}
+1..200 | ForEach-Object { Set-Content -LiteralPath (Join-Path $src ('many\f{0:D3}.txt' -f $_)) -Value "file $_" -NoNewline }
+$srcHash = @{}
+Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object { $srcHash[$_.FullName.Substring($src.Length + 1)] = Hash $_.FullName }
+
+# ---- platform ---------------------------------------------------------------
+Check 'platform info' { $i = Cf info | Out-String | ConvertFrom-Json; Assert $i.supported "not supported: $($i.supported_error)"; "build $($i.platform_build).$($i.platform_revision) supported=$($i.supported)" }
+Check 'runner' -Info { $os = Get-CimInstance Win32_OperatingSystem; "$($os.Caption) $($os.Version) $env:PROCESSOR_ARCHITECTURE populate=$Populate register=$Register" }
+Check 'root volume is NTFS' { $fs = (Get-Volume -FilePath $root).FileSystemType; Assert ($fs -eq 'NTFS') "file system $fs"; "$fs" }
+
+# ---- register ---------------------------------------------------------------
+if ($Register -eq 'winrt') {
+  Check 'register (WinRT StorageProviderSyncRootManager)' { Cf register -id $id -root $root -name 'cfspike'; 'ok' }
+  Check 'registered (GetSyncRootInformationForId)' { $r = Cf registered -id $id | Out-String | ConvertFrom-Json; Assert $r.registered 'not registered'; 'yes' }
+  Check 'SyncRootManager registry key' { $k = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$id"; Assert (Test-Path $k) "$k missing"; (Get-ItemProperty $k | Select-Object DisplayNameResource, IconResource, Flags | ConvertTo-Json -Compress) }
+  Check 'navigation pane entry (HKCU Desktop\NameSpace)' -Info {
+    $hit = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace' -ErrorAction SilentlyContinue | Where-Object { $_.GetValue('') -eq 'cfspike' }
+    Assert ($null -ne $hit) 'no NameSpace entry named cfspike'
+    ($hit | ForEach-Object { $_.PSChildName }) -join ','
+  }
+} else {
+  Check 'register (CfRegisterSyncRoot)' { Cf register -low -id $id -root $root -name 'cfspike'; 'ok' }
+}
+Check 'root is a sync root' { $s = State $root; Assert $s.sync_root "state $($s | ConvertTo-Json -Compress)"; 'yes' }
+
+$serve = $null
+Check 'connect (cfspike serve)' { $script:serve = StartServe; "pid $($script:serve.Id)" }
+
+# ---- reading ---------------------------------------------------------------
+Check 'root listing matches the server' {
+  $want = (Get-ChildItem -LiteralPath $src | Sort-Object Name | ForEach-Object Name) -join '|'
+  $got = (Get-ChildItem -LiteralPath $root | Sort-Object Name | ForEach-Object Name) -join '|'
+  Assert ($want -eq $got) "listing differs: got [$got] want [$want]"
+  "$(@(Get-ChildItem -LiteralPath $root).Count) entries"
+}
+Check 'a listed file is a placeholder without its bytes' {
+  $s = State (Join-Path $root 'hello.txt')
+  Assert $s.placeholder 'not a placeholder'
+  Assert ($s.on_disk -eq 0) "on_disk $($s.on_disk)"
+  $attr = [int](Get-Item -LiteralPath (Join-Path $root 'hello.txt') -Force).Attributes
+  "partial=$($s.partial) in_sync=$($s.in_sync) attributes=0x$('{0:X}' -f $attr) identity=$($s.identity)"
+}
+Check 'size and date come from the server' {
+  $l = Get-Item -LiteralPath (Join-Path $root 'random-10m.bin'); $r = Get-Item -LiteralPath (Join-Path $src 'random-10m.bin')
+  Assert ($l.Length -eq $r.Length) "size $($l.Length) vs $($r.Length)"
+  Assert ([math]::Abs(($l.LastWriteTimeUtc - $r.LastWriteTimeUtc).TotalSeconds) -lt 2) "mtime $($l.LastWriteTimeUtc) vs $($r.LastWriteTimeUtc)"
+  "$($l.Length) bytes"
+}
+Check 'opening a file downloads it (small)' {
+  Assert ((Hash (Join-Path $root 'hello.txt')) -eq $srcHash['hello.txt']) 'hash differs'
+  $s = State (Join-Path $root 'hello.txt'); Assert ($s.on_disk -gt 0 -and -not $s.partial) "after read: $($s | ConvertTo-Json -Compress)"
+  "in_sync=$($s.in_sync)"
+}
+Check 'empty file' { $b = [System.IO.File]::ReadAllBytes((Join-Path $root 'empty.bin')); Assert ($b.Length -eq 0) "length $($b.Length)"; 'ok' }
+Check 'opening a file downloads it (10 MiB, several blocks)' {
+  Assert ((Hash (Join-Path $root 'random-10m.bin')) -eq $srcHash['random-10m.bin']) 'hash differs'
+  $done = @(Events 'fetch_data_done' | Where-Object { $_.path -like '*random-10m.bin' })
+  if ($done.Count) { "transfers=$($done[-1].transfers)" } else { 'no fetch_data_done logged' }
+}
+Check 'reading from the middle of a 64 MiB file' {
+  $fs = [System.IO.File]::OpenRead((Join-Path $root 'big-64m.bin'))
+  try { [void]$fs.Seek(32MB, 'Begin'); $got = [byte[]]::new(4096); [void]$fs.Read($got, 0, 4096) } finally { $fs.Dispose() }
+  $fr = [System.IO.File]::OpenRead((Join-Path $src 'big-64m.bin'))
+  try { [void]$fr.Seek(32MB, 'Begin'); $want = [byte[]]::new(4096); [void]$fr.Read($want, 0, 4096) } finally { $fr.Dispose() }
+  Assert ([System.Linq.Enumerable]::SequenceEqual($got, $want)) 'bytes differ'
+  $req = @(Events 'fetch_data' | Where-Object { $_.path -like '*big-64m.bin' })
+  $first = if ($req.Count) { "offset $($req[0].offset) length $($req[0].length)" } else { 'none logged' }
+  "requests=$($req.Count) first=$first"
+}
+Check 'nested folders list and read' {
+  $want = (Get-ChildItem -LiteralPath (Join-Path $src 'docs') -Recurse | ForEach-Object { $_.FullName.Substring($src.Length) } | Sort-Object) -join '|'
+  $got = (Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Recurse | ForEach-Object { $_.FullName.Substring($root.Length) } | Sort-Object) -join '|'
+  Assert ($want -eq $got) "got [$got] want [$want]"
+  Assert ((Hash (Join-Path $root 'docs\nested\deep.txt')) -eq $srcHash['docs\nested\deep.txt']) 'deep.txt differs'
+  'ok'
+}
+Check 'empty folder' { $n = @(Get-ChildItem -LiteralPath (Join-Path $root 'emptydir')).Count; Assert ($n -eq 0) "$n entries"; 'ok' }
+Check 'non-ASCII name' { $p = Join-Path $root $uni; Assert (Test-Path -LiteralPath $p) 'missing'; Assert ((Hash $p) -eq $srcHash[$uni]) 'hash differs'; 'ok' }
+Check '200 entries in one folder, every one readable by state (no error 363)' {
+  $files = @(Get-ChildItem -LiteralPath (Join-Path $root 'many'))
+  Assert ($files.Count -eq 200) "$($files.Count) entries"
+  $bad = @($files | Where-Object { $s = State $_.FullName; -not $s.placeholder -or ($s.PSObject.Properties.Name -contains 'error') })
+  Assert ($bad.Count -eq 0) "$($bad.Count) bad: $($bad[0].Name)"
+  foreach ($n in 'f001.txt', 'f100.txt', 'f200.txt') { Assert ((Hash (Join-Path $root "many\$n")) -eq $srcHash["many\$n"]) "$n differs" }
+  'ok'
+}
+
+# ---- free up space / keep ----------------------------------------------------
+Check 'free up space (CfDehydratePlaceholder) and read again' {
+  $p = Join-Path $root 'hello.txt'
+  Cf dehydrate $p
+  $s = State $p; Assert ($s.on_disk -eq 0) "on_disk $($s.on_disk) after dehydrate"
+  Assert ((Hash $p) -eq $srcHash['hello.txt']) 'hash differs after re-read'
+  'ok'
+}
+Check 'always keep (CfHydratePlaceholder from the provider process)' {
+  $p = Join-Path $root 'random-10m.bin'
+  Cf dehydrate $p
+  Cf hydrate $p
+  $s = State $p; Assert ($s.on_disk -eq (Get-Item -LiteralPath $p).Length) "on_disk $($s.on_disk)"
+  'ok'
+}
+Check 'attrib +P / +U set the pin attributes Explorer uses' -Info {
+  $p = Join-Path $root 'docs\a.txt'
+  attrib +P $p; $a = State $p
+  attrib -P +U $p; $b = State $p
+  attrib -U $p
+  "after +P pinned=$($a.pinned); after +U unpinned=$($b.unpinned)"
+}
+Check 'pin state through the API' {
+  $p = Join-Path $root 'docs\b.txt'
+  Cf pin $p; $s = State $p; Assert $s.pinned 'not pinned'
+  Cf unpin $p; $s = State $p; Assert $s.unpinned 'not unpinned'
+  'ok'
+}
+
+# ---- changes made here --------------------------------------------------------
+Check 'a local edit marks the file not in sync' {
+  $p = Join-Path $root 'edit-me.txt'
+  [void](Hash $p)
+  Add-Content -LiteralPath $p -Value ' edited' -NoNewline
+  $s = State $p; Assert (-not $s.in_sync) "still in sync: $($s | ConvertTo-Json -Compress)"
+  'ok'
+}
+Check 'a new local file is not a placeholder' -Info {
+  $p = Join-Path $root 'new-here.txt'; Set-Content -LiteralPath $p -Value 'new' -NoNewline
+  $s = State $p; "placeholder=$($s.placeholder) in_sync=$($s.in_sync)"
+}
+Check 'rename reaches the server' {
+  Rename-Item -LiteralPath (Join-Path $root 'rename-me.txt') -NewName 'renamed.txt'
+  Assert (WaitUntil { (Test-Path (Join-Path $src 'renamed.txt')) -and -not (Test-Path (Join-Path $src 'rename-me.txt')) }) "server: $(Get-ChildItem $src -Name)"
+  'ok'
+}
+Check 'move into a subfolder reaches the server' {
+  Move-Item -LiteralPath (Join-Path $root 'move-in.txt') -Destination (Join-Path $root 'docs\move-in.txt')
+  Assert (WaitUntil { Test-Path (Join-Path $src 'docs\move-in.txt') }) 'not moved on the server'
+  'ok'
+}
+Check 'delete reaches the server' {
+  Remove-Item -LiteralPath (Join-Path $root 'delete-me.txt')
+  Assert (WaitUntil { -not (Test-Path (Join-Path $src 'delete-me.txt')) }) 'still on the server'
+  $d = @(Events 'delete' | Where-Object { $_.path -like '*delete-me.txt' })
+  if ($d.Count) { "by $($d[-1].image)" } else { 'no delete callback logged' }
+}
+Check 'delete a folder reaches the server' {
+  Remove-Item -LiteralPath (Join-Path $root 'dir-to-delete') -Recurse
+  Assert (WaitUntil { -not (Test-Path (Join-Path $src 'dir-to-delete')) }) 'still on the server'
+  'ok'
+}
+Check 'move out of the root = delete on the server' -Info {
+  Move-Item -LiteralPath (Join-Path $root 'move-out.txt') -Destination (Join-Path $outside 'move-out.txt')
+  $gone = WaitUntil { -not (Test-Path (Join-Path $src 'move-out.txt')) }
+  $content = Get-Content -LiteralPath (Join-Path $outside 'move-out.txt') -Raw
+  "server gone=$gone; moved copy='$content'"
+}
+
+# ---- Explorer, as far as a runner shows it ----------------------------------------
+Check 'Shell.Application sees the placeholder state' -Info {
+  $shell = New-Object -ComObject Shell.Application
+  $item = $shell.NameSpace($root).ParseName('big-64m.bin')
+  $props = 'System.FilePlaceholderStatus', 'System.StorageProviderState', 'System.StorageProviderUIStatus', 'System.ItemType'
+  ($props | ForEach-Object { "$_=$($item.ExtendedProperty($_))" }) -join '; '
+}
+Check 'Explorer window on the root (screenshot)' -Info {
+  Start-Process explorer.exe -ArgumentList $root
+  Start-Sleep -Seconds 6
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+  $bmp.Save((Join-Path $Out "explorer-$Populate-$Register.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+  $g.Dispose(); $bmp.Dispose()
+  $w = Get-Process explorer -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | ForEach-Object MainWindowTitle
+  "screen $($b.Width)x$($b.Height); windows: $($w -join ', ')"
+}
+Check 'who else opened files (antivirus, indexer)' -Info {
+  $imgs = Events 'fetch_data' | ForEach-Object { if ($_.image) { Split-Path -Leaf $_.image } else { '?' } } | Group-Object | ForEach-Object { "$($_.Name)x$($_.Count)" }
+  $imgs -join ', '
+}
+
+# ---- cancellation -------------------------------------------------------------
+Check 'serve stops cleanly' { $code = StopServe $script:serve; Assert ($code -eq 0) "exit code $code"; 'ok' }
+Check 'a cancelled read reaches the provider (CANCEL_FETCH_DATA)' -Info {
+  $s2 = StartServe @('-delay', '2s')
+  try {
+    $reader = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "[System.IO.File]::ReadAllBytes('$(Join-Path $root 'cancel-8m.bin')').Length" -PassThru -WindowStyle Hidden
+    Start-Sleep -Seconds 3
+    Stop-Process -Id $reader.Id -Force
+    $seen = WaitUntil { @(Events 'cancel_fetch_data').Count -gt 0 } 90
+    "cancel seen=$seen; failed fetches=$(@(Events 'fetch_data_failed').Count)"
+  } finally { [void](StopServe $s2) }
+}
+Check 'reading with the provider stopped fails, not hangs' -Info {
+  $t = [System.Diagnostics.Stopwatch]::StartNew()
+  try { [void][System.IO.File]::ReadAllBytes((Join-Path $root 'many\f150.txt')); "read succeeded after $($t.ElapsedMilliseconds) ms" }
+  catch { "failed after $($t.ElapsedMilliseconds) ms: $($_.Exception.InnerException.Message)$($_.Exception.Message)" }
+}
+
+# ---- unregister -----------------------------------------------------------------
+if ($Register -eq 'winrt') {
+  Check 'unregister' { Cf unregister -id $id; $r = Cf registered -id $id | Out-String | ConvertFrom-Json; Assert (-not $r.registered) 'still registered'; 'ok' }
+  Check 'registry key removed' { Assert (-not (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$id")) 'still there'; 'ok' }
+} else {
+  Check 'unregister (CfUnregisterSyncRoot)' { Cf unregister -low -id $id -root $root; 'ok' }
+}
+Check 'what is left in the folder after unregistering' -Info {
+  $all = @(Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue)
+  $s = State (Join-Path $root 'hello.txt')
+  "$($all.Count) items; hello.txt placeholder=$($s.placeholder) on_disk=$($s.on_disk)"
+}
+
+# ---- report ----------------------------------------------------------------------
+$results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Out "results-$Populate-$Register.json")
+$failed = @($results | Where-Object { $_.required -and -not $_.ok })
+if ($env:GITHUB_STEP_SUMMARY) {
+  $md = @("### cfspike populate=$Populate register=$Register on $env:PROCESSOR_ARCHITECTURE", '', '| check | result | detail |', '|---|---|---|')
+  foreach ($r in $results) {
+    $res = if ($r.ok) { 'pass' } elseif ($r.required) { '**FAIL**' } else { 'info' }
+    $md += "| $($r.name) | $res | $(($r.detail -replace '\|', '/') -replace '\r?\n', ' ') |"
+  }
+  $md -join "`n" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+}
+Write-Host "$($results.Count) checks, $($failed.Count) required failed"
+if ($failed.Count -gt 0) { exit 1 }

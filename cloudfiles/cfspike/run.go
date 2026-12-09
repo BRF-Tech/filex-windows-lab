@@ -1,0 +1,187 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strconv"
+	"time"
+
+	"github.com/BRF-Tech/filex-windows-lab/cloudfiles"
+)
+
+func run(cmd string, args []string) error {
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	switch cmd {
+	case "info":
+		build, rev, integ, err := cloudfiles.PlatformVersion()
+		out := map[string]any{"platform_build": build, "platform_revision": rev, "platform_integration": integ}
+		if err != nil {
+			out["platform_error"] = err.Error()
+		}
+		if err := cloudfiles.Supported(); err != nil {
+			out["supported"] = false
+			out["supported_error"] = err.Error()
+		} else {
+			out["supported"] = true
+		}
+		printJSON(out)
+		return nil
+
+	case "register", "unregister", "registered":
+		id := fs.String("id", "", "sync root id")
+		root := fs.String("root", "", "sync root folder")
+		name := fs.String("name", "cfspike", "display name")
+		icon := fs.String("icon", `%SystemRoot%\system32\imageres.dll,-1043`, "icon resource")
+		low := fs.Bool("low", false, "CfRegisterSyncRoot only (no Explorer entry)")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		r := cloudfiles.SyncRoot{ID: *id, Path: *root, DisplayName: *name, Icon: os.ExpandEnv(expandWin(*icon)), Version: "1"}
+		switch {
+		case cmd == "registered":
+			ok, err := cloudfiles.Registered(*id)
+			if err != nil {
+				return err
+			}
+			printJSON(map[string]any{"id": *id, "registered": ok})
+			return nil
+		case cmd == "register" && *low:
+			return cloudfiles.RegisterLowLevel(r)
+		case cmd == "register":
+			return cloudfiles.Register(r)
+		case *low:
+			return cloudfiles.UnregisterLowLevel(*root)
+		default:
+			return cloudfiles.Unregister(*id)
+		}
+
+	case "serve":
+		root := fs.String("root", "", "sync root folder (registered)")
+		src := fs.String("src", "", "the folder that plays the server")
+		populate := fs.String("populate", "one", "one, batch or create")
+		ready := fs.String("ready", "", "file written once connected")
+		stop := fs.String("stop", "", "file whose appearance stops the server")
+		logPath := fs.String("log", "", "JSON lines log (stderr as well)")
+		delay := fs.Duration("delay", 0, "pause before each block sent (to test cancellation)")
+		limit := fs.Duration("for", 10*time.Minute, "longest run")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		mode, err := cloudfiles.ParsePopulate(*populate)
+		if err != nil {
+			return err
+		}
+		lg, err := newLogger(*logPath)
+		if err != nil {
+			return err
+		}
+		defer lg.close()
+		p := &mirror{root: *root, src: *src, delay: *delay, log: lg.event}
+		conn, err := cloudfiles.Connect(*root, p, cloudfiles.ConnectOptions{Populate: mode, Log: lg.event})
+		if err != nil {
+			return err
+		}
+		lg.event("connected", "root", *root, "src", *src, "populate", mode.String())
+		if *ready != "" {
+			if err := os.WriteFile(*ready, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+				_ = conn.Close()
+				return err
+			}
+		}
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt)
+		deadline := time.After(*limit)
+		tick := time.NewTicker(200 * time.Millisecond)
+		defer tick.Stop()
+	wait:
+		for {
+			select {
+			case <-sig:
+				break wait
+			case <-deadline:
+				lg.event("time_limit", "for", limit.String())
+				break wait
+			case <-tick.C:
+				if *stop != "" {
+					if _, err := os.Stat(*stop); err == nil {
+						break wait
+					}
+				}
+			}
+		}
+		err = conn.Close()
+		lg.event("closed", "err", fmt.Sprint(err))
+		return err
+
+	case "state":
+		out := []map[string]any{}
+		for _, p := range args {
+			st, err := cloudfiles.GetState(p)
+			m := map[string]any{"path": p, "placeholder": st.Placeholder, "sync_root": st.SyncRoot, "in_sync": st.InSync, "partial": st.Partial, "pinned": st.Pinned, "unpinned": st.Unpinned, "on_disk": st.OnDisk, "identity": string(st.Identity)}
+			if err != nil {
+				m["error"] = err.Error()
+			}
+			out = append(out, m)
+		}
+		printJSON(out)
+		return nil
+
+	case "hydrate", "dehydrate", "pin", "unpin":
+		if len(args) != 1 {
+			return fmt.Errorf("%s PATH", cmd)
+		}
+		switch cmd {
+		case "hydrate":
+			return cloudfiles.Hydrate(args[0])
+		case "dehydrate":
+			return cloudfiles.Dehydrate(args[0])
+		case "pin":
+			return cloudfiles.SetPin(args[0], cloudfiles.PinPinned, false)
+		default:
+			return cloudfiles.SetPin(args[0], cloudfiles.PinUnpinned, false)
+		}
+
+	case "insync":
+		if len(args) != 2 {
+			return errors.New("insync PATH true|false")
+		}
+		v, err := strconv.ParseBool(args[1])
+		if err != nil {
+			return err
+		}
+		return cloudfiles.SetInSync(args[0], v)
+
+	case "create":
+		dir := fs.String("dir", "", "folder to create in")
+		name := fs.String("name", "", "leaf name")
+		size := fs.Int64("size", 0, "file size")
+		folder := fs.Bool("folder", false, "a folder placeholder")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		return cloudfiles.CreatePlaceholder(*dir, cloudfiles.Placeholder{Name: *name, Dir: *folder, Size: *size, Modified: time.Now(), Identity: []byte("created:" + *name), Populated: *folder})
+	}
+	return fmt.Errorf("unknown command %q", cmd)
+}
+
+// expandWin turns %VAR% into ${VAR} for os.ExpandEnv.
+func expandWin(s string) string {
+	out := []rune{}
+	open := false
+	for _, r := range s {
+		if r == '%' {
+			if open {
+				out = append(out, '}')
+			} else {
+				out = append(out, '$', '{')
+			}
+			open = !open
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}

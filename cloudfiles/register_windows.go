@@ -1,0 +1,314 @@
+//go:build windows && (amd64 || arm64)
+
+package cloudfiles
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"time"
+	"unsafe"
+
+	"github.com/go-ole/go-ole"
+	"github.com/saltosystems/winrt-go/windows/foundation"
+	"github.com/saltosystems/winrt-go/windows/storage/streams"
+
+	"github.com/BRF-Tech/filex-windows-lab/cloudfiles/internal/winrt/storage"
+	"github.com/BRF-Tech/filex-windows-lab/cloudfiles/internal/winrt/storage/provider"
+)
+
+// Registration with Explorer: StorageProviderSyncRootManager, the WinRT
+// class that writes the sync root under HKLM\...\SyncRootManager, adds the
+// navigation pane entry and registers the folder with the cloud filter
+// (it calls CfRegisterSyncRoot itself). An unpackaged program may call it;
+// a packaged (MSIX) one also needs the windows.cloudFiles extension in its
+// manifest so Windows removes the registration on uninstall.
+
+const roInitMultithreaded = 1
+
+// withWinRT runs fn on an OS thread of its own in the multithreaded
+// apartment. The thread is never unlocked, so it ends with the goroutine
+// and takes its COM state with it.
+func withWinRT(fn func() error) (err error) {
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("cloudfiles: WinRT call panicked: %v", r)
+			}
+		}()
+		if err := ole.RoInitialize(roInitMultithreaded); err != nil {
+			var oe *ole.OleError
+			if !errors.As(err, &oe) || oe.Code() != 1 { // S_FALSE: already initialised
+				done <- fmt.Errorf("cloudfiles: RoInitialize: %w", err)
+				return
+			}
+		}
+		done <- fn()
+	}()
+	return <-done
+}
+
+// Supported reports nil when this Windows can host a sync root.
+func Supported() error {
+	if _, _, _, err := PlatformVersion(); err != nil {
+		return err
+	}
+	return withWinRT(func() error {
+		ok, err := provider.StorageProviderSyncRootManagerIsSupported()
+		if err != nil {
+			// IsSupported is newer than the manager itself (Windows 10
+			// 2004); without it, cldapi being there is the answer.
+			return nil
+		}
+		if !ok {
+			return ErrUnsupported
+		}
+		return nil
+	})
+}
+
+// awaitAsync waits for a WinRT IAsyncOperation by polling its IAsyncInfo
+// status: no completion delegate, so no COM callback into Go.
+func awaitAsync(op *foundation.IAsyncOperation, limit time.Duration) error {
+	itf, err := op.QueryInterface(ole.NewGUID(foundation.GUIDIAsyncInfo))
+	if err != nil {
+		return fmt.Errorf("cloudfiles: IAsyncInfo: %w", err)
+	}
+	info := (*foundation.IAsyncInfo)(unsafe.Pointer(itf))
+	defer info.Release()
+	deadline := time.Now().Add(limit)
+	for {
+		st, err := info.GetStatus()
+		if err != nil {
+			return fmt.Errorf("cloudfiles: async status: %w", err)
+		}
+		switch st {
+		case foundation.AsyncStatusCompleted:
+			return nil
+		case foundation.AsyncStatusCanceled:
+			return errors.New("cloudfiles: async operation cancelled")
+		case foundation.AsyncStatusError:
+			code, err := info.GetErrorCode()
+			if err != nil {
+				return fmt.Errorf("cloudfiles: async operation failed: %w", err)
+			}
+			return fmt.Errorf("cloudfiles: async operation failed: %w", hresult(uintptr(uint32(code.Value))))
+		}
+		if time.Now().After(deadline) {
+			_ = info.Cancel()
+			return fmt.Errorf("cloudfiles: async operation still running after %s", limit)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// folderFromPath is StorageFolder.GetFolderFromPathAsync(path), as its
+// default interface IStorageFolder. The caller releases it.
+func folderFromPath(path string) (*storage.IStorageFolder, error) {
+	op, err := storage.StorageFolderGetFolderFromPathAsync(path)
+	if err != nil {
+		return nil, fmt.Errorf("cloudfiles: StorageFolder for %s: %w", path, err)
+	}
+	defer op.Release()
+	if err := awaitAsync(op, 30*time.Second); err != nil {
+		return nil, fmt.Errorf("cloudfiles: StorageFolder for %s: %w", path, err)
+	}
+	res, err := op.GetResults()
+	if err != nil {
+		return nil, fmt.Errorf("cloudfiles: StorageFolder for %s: %w", path, err)
+	}
+	if res == nil {
+		return nil, fmt.Errorf("cloudfiles: StorageFolder for %s: no result", path)
+	}
+	return (*storage.IStorageFolder)(res), nil
+}
+
+// buffer copies b into a WinRT IBuffer. The caller releases it.
+func buffer(b []byte) (*streams.IBuffer, error) {
+	w, err := streams.NewDataWriter()
+	if err != nil {
+		return nil, err
+	}
+	defer w.Release()
+	if len(b) > 0 {
+		if err := w.WriteBytes(uint32(len(b)), b); err != nil {
+			return nil, err
+		}
+	}
+	return w.DetachBuffer()
+}
+
+// Register registers r with Explorer (or updates the registration with the
+// same id). The folder must exist, be on NTFS and not be under %TEMP%.
+func Register(r SyncRoot) error {
+	if r.ID == "" || r.Path == "" || r.DisplayName == "" {
+		return errors.New("cloudfiles: a sync root needs an id, a path and a display name")
+	}
+	if err := loadAPI(); err != nil {
+		return err
+	}
+	return withWinRT(func() error {
+		info, err := provider.NewStorageProviderSyncRootInfo()
+		if err != nil {
+			return fmt.Errorf("cloudfiles: StorageProviderSyncRootInfo: %w", err)
+		}
+		defer info.Release()
+		folder, err := folderFromPath(r.Path)
+		if err != nil {
+			return err
+		}
+		defer folder.Release()
+		rootIdentity := r.Identity
+		if len(rootIdentity) == 0 {
+			rootIdentity = []byte(r.ID)
+		}
+		ctxBuf, err := buffer(rootIdentity)
+		if err != nil {
+			return fmt.Errorf("cloudfiles: context buffer: %w", err)
+		}
+		defer ctxBuf.Release()
+
+		steps := []struct {
+			what string
+			do   func() error
+		}{
+			{"Id", func() error { return info.SetId(r.ID) }},
+			{"Path", func() error { return info.SetPath(folder) }},
+			{"DisplayNameResource", func() error { return info.SetDisplayNameResource(r.DisplayName) }},
+			{"IconResource", func() error { return info.SetIconResource(r.Icon) }},
+			{"Version", func() error { return info.SetVersion(r.Version) }},
+			{"HydrationPolicy", func() error { return info.SetHydrationPolicy(provider.StorageProviderHydrationPolicyFull) }},
+			{"HydrationPolicyModifier", func() error {
+				return info.SetHydrationPolicyModifier(provider.StorageProviderHydrationPolicyModifierNone)
+			}},
+			{"PopulationPolicy", func() error { return info.SetPopulationPolicy(provider.StorageProviderPopulationPolicyFull) }},
+			{"InSyncPolicy", func() error {
+				return info.SetInSyncPolicy(provider.StorageProviderInSyncPolicyPreserveInsyncForSyncEngine)
+			}},
+			{"HardlinkPolicy", func() error { return info.SetHardlinkPolicy(provider.StorageProviderHardlinkPolicyNone) }},
+			{"ShowSiblingsAsGroup", func() error { return info.SetShowSiblingsAsGroup(false) }},
+			{"AllowPinning", func() error { return info.SetAllowPinning(true) }},
+			{"Context", func() error { return info.SetContext(ctxBuf) }},
+		}
+		for _, s := range steps {
+			if s.what == "IconResource" && r.Icon == "" {
+				continue
+			}
+			if s.what == "Version" && r.Version == "" {
+				continue
+			}
+			if err := s.do(); err != nil {
+				return fmt.Errorf("cloudfiles: sync root %s: %w", s.what, err)
+			}
+		}
+		if err := provider.StorageProviderSyncRootManagerRegister(info); err != nil {
+			return fmt.Errorf("cloudfiles: register %s at %s: %w", r.ID, r.Path, err)
+		}
+		return nil
+	})
+}
+
+// Unregister removes the registration with id. Placeholders that were
+// never hydrated stay behind as files that cannot be opened; the caller
+// deals with the folder (filex's uninstall leaves it to the user).
+func Unregister(id string) error {
+	return withWinRT(func() error {
+		if err := provider.StorageProviderSyncRootManagerUnregister(id); err != nil {
+			return fmt.Errorf("cloudfiles: unregister %s: %w", id, err)
+		}
+		return nil
+	})
+}
+
+// Registered reports whether a sync root with id is registered.
+func Registered(id string) (bool, error) {
+	var found bool
+	err := withWinRT(func() error {
+		info, err := provider.StorageProviderSyncRootManagerGetSyncRootInformationForId(id)
+		if err != nil {
+			var oe *ole.OleError
+			if errors.As(err, &oe) {
+				switch uint32(oe.Code()) {
+				case 0x80070490, 0x80070002, 0x80070003: // ERROR_NOT_FOUND, FILE_NOT_FOUND, PATH_NOT_FOUND
+					return nil
+				}
+			}
+			return fmt.Errorf("cloudfiles: look up %s: %w", id, err)
+		}
+		if info != nil {
+			info.Release()
+			found = true
+		}
+		return nil
+	})
+	return found, err
+}
+
+// RegisterLowLevel registers path with the cloud filter only
+// (CfRegisterSyncRoot): placeholders and callbacks work, but there is no
+// navigation pane entry and no HKLM SyncRootManager key. The spike uses it
+// to tell a WinRT problem from a filter problem; filex does not.
+func RegisterLowLevel(r SyncRoot) error {
+	if err := loadAPI(); err != nil {
+		return err
+	}
+	path, err := utf16Ptr(r.Path)
+	if err != nil {
+		return err
+	}
+	name, err := utf16Ptr(r.DisplayName)
+	if err != nil {
+		return err
+	}
+	ver := r.Version
+	if ver == "" {
+		ver = "0"
+	}
+	version, err := utf16Ptr(ver)
+	if err != nil {
+		return err
+	}
+	ident := append([]byte(nil), r.Identity...)
+	if len(ident) == 0 {
+		ident = []byte(r.ID)
+	}
+	reg := cfSyncRegistration{
+		ProviderName:           name,
+		ProviderVersion:        version,
+		SyncRootIdentity:       unsafe.Pointer(&ident[0]),
+		SyncRootIdentityLength: uint32(len(ident)),
+	}
+	reg.StructSize = uint32(unsafe.Sizeof(reg))
+	pol := cfSyncPolicies{
+		HydrationPrimary:  cfHydrationPolicyFull,
+		PopulationPrimary: cfPopulationPolicyFull,
+		InSync:            cfInSyncPolicyPreserveForEngine,
+	}
+	pol.StructSize = uint32(unsafe.Sizeof(pol))
+	r1, _, _ := procCfRegisterSyncRoot.Call(uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&reg)), uintptr(unsafe.Pointer(&pol)), cfRegisterFlagUpdate)
+	runtime.KeepAlive(ident)
+	runtime.KeepAlive(name)
+	runtime.KeepAlive(version)
+	if err := hresult(r1); err != nil {
+		return fmt.Errorf("cloudfiles: CfRegisterSyncRoot %s: %w", r.Path, err)
+	}
+	return nil
+}
+
+// UnregisterLowLevel is CfUnregisterSyncRoot(path).
+func UnregisterLowLevel(path string) error {
+	if err := loadAPI(); err != nil {
+		return err
+	}
+	p, err := utf16Ptr(path)
+	if err != nil {
+		return err
+	}
+	r, _, _ := procCfUnregisterSyncRoot.Call(uintptr(unsafe.Pointer(p)))
+	if err := hresult(r); err != nil {
+		return fmt.Errorf("cloudfiles: CfUnregisterSyncRoot %s: %w", path, err)
+	}
+	return nil
+}
