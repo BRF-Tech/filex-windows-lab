@@ -21,11 +21,17 @@ foreach ($d in $root, $src, $outside, $Out) { New-Item -ItemType Directory -Forc
 $log = Join-Path $Out 'serve.jsonl'
 $ready = Join-Path $Out 'serve.ready'
 $stop = Join-Path $Out 'serve.stop'
+$selfHydrate = Join-Path $Out 'serve.hydrate'
+$selfList = Join-Path $Out 'serve.list'
+$selfDehydrate = Join-Path $Out 'serve.dehydrate'
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $id = "cfspike!$sid!lab"
 $results = [System.Collections.Generic.List[object]]::new()
 
 function Check([string]$Name, [scriptblock]$Body, [switch]$Info) {
+  # The name first: a check that hangs until the step's timeout is then the
+  # last line of the log.
+  Write-Host "....  $Name"
   $t = [System.Diagnostics.Stopwatch]::StartNew()
   try {
     $detail = (& $Body) -join ' '
@@ -46,7 +52,31 @@ function WaitUntil([scriptblock]$Cond, [int]$Seconds = 10) {
   while ((Get-Date) -lt $end) { if (& $Cond) { return $true }; Start-Sleep -Milliseconds 200 }
   return [bool](& $Cond)
 }
-function Cf { & $Exe @args; if ($LASTEXITCODE -ne 0) { throw "cfspike $($args -join ' ') exited $LASTEXITCODE" } }
+# Each cfspike call has a time limit and its error text in the failure: in
+# lab run 2 one `cfspike dehydrate` waited 20 minutes, until serve's own
+# limit, and every check after it met a stopped provider.
+$CfSeconds = 90
+function Cf {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
+  foreach ($a in $args) { $psi.ArgumentList.Add([string]$a) }
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $so = $p.StandardOutput.ReadToEndAsync()
+  $se = $p.StandardError.ReadToEndAsync()
+  if (-not $p.WaitForExit($CfSeconds * 1000)) {
+    try { $p.Kill($true) } catch { }
+    throw "cfspike $($args -join ' ') did not finish within $CfSeconds s"
+  }
+  $p.WaitForExit()
+  $err = "$($se.Result)".Trim()
+  if ($p.ExitCode -ne 0) { throw "cfspike $($args -join ' ') exited $($p.ExitCode): $err" }
+  $so.Result
+}
+function Prop($Obj, [string]$Name) { $q = $Obj.PSObject.Properties[$Name]; if ($q) { $q.Value } }
 function State([string]$Path) { (Cf state $Path | Out-String | ConvertFrom-Json)[0] }
 function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 function Events([string]$Name) {
@@ -61,7 +91,7 @@ function RandomFile([string]$Path, [long]$Size, [int]$Seed) {
 }
 function StartServe([string[]]$Extra = @()) {
   Remove-Item -Force -ErrorAction SilentlyContinue $ready, $stop
-  $a = @('serve', '-root', $root, '-src', $src, '-populate', $Populate, '-ready', $ready, '-stop', $stop, '-log', $log, '-for', '20m') + $Extra
+  $a = @('serve', '-root', $root, '-src', $src, '-populate', $Populate, '-ready', $ready, '-stop', $stop, '-log', $log, '-selfhydrate', $selfHydrate, '-selfdehydrate', $selfDehydrate, '-selflist', $selfList, '-for', '20m') + $Extra
   $p = Start-Process -FilePath $Exe -ArgumentList $a -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Out 'serve.stdout') -RedirectStandardError (Join-Path $Out "serve.$([guid]::NewGuid().ToString('N').Substring(0,6)).stderr")
   if (-not (WaitUntil { Test-Path $ready } 60)) { throw 'cfspike serve did not connect within 60 s' }
   return $p
@@ -88,11 +118,13 @@ foreach ($n in 'rename-me.txt', 'delete-me.txt', 'move-out.txt', 'move-in.txt', 
   Set-Content -LiteralPath (Join-Path $src $n) -Value $n -NoNewline
 }
 1..200 | ForEach-Object { Set-Content -LiteralPath (Join-Path $src ('many\f{0:D3}.txt' -f $_)) -Value "file $_" -NoNewline }
+New-Item -ItemType Directory -Force -Path (Join-Path $src 'selflist') | Out-Null
+1..3 | ForEach-Object { Set-Content -LiteralPath (Join-Path $src "selflist\s$_.txt") -Value "s$_" -NoNewline }
 $srcHash = @{}
 Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object { $srcHash[$_.FullName.Substring($src.Length + 1)] = Hash $_.FullName }
 
 # ---- platform ---------------------------------------------------------------
-Check 'platform info' { $i = Cf info | Out-String | ConvertFrom-Json; Assert $i.supported "not supported: $($i.supported_error)"; "build $($i.platform_build).$($i.platform_revision) supported=$($i.supported)" }
+Check 'platform info' { $i = Cf info | Out-String | ConvertFrom-Json; Assert $i.supported "not supported: $(Prop $i 'supported_error')"; "build $($i.platform_build).$($i.platform_revision) supported=$($i.supported) placeholder_mode=$(Prop $i 'placeholder_mode')$(Prop $i 'placeholder_mode_error')" }
 Check 'runner' -Info { $os = Get-CimInstance Win32_OperatingSystem; "$($os.Caption) $($os.Version) $env:PROCESSOR_ARCHITECTURE populate=$Populate register=$Register" }
 Check 'root volume is NTFS' { $fs = (Get-Volume -FilePath $root).FileSystemType; Assert ($fs -eq 'NTFS') "file system $fs"; "$fs" }
 
@@ -120,6 +152,18 @@ Check 'root listing matches the server' {
   $got = (Get-ChildItem -LiteralPath $root | Sort-Object Name | ForEach-Object Name) -join '|'
   Assert ($want -eq $got) "listing differs: got [$got] want [$want]"
   "$(@(Get-ChildItem -LiteralPath $root).Count) entries"
+}
+Check 'a listing from the provider''s own process: does Windows ask the provider for it?' -Info {
+  # The engine must never read a folder Windows has not listed: if this says
+  # "asked", a walk from the provider's process lists the server folder.
+  $dir = Join-Path $root 'selflist'
+  $before = @(Events 'fetch_placeholders' | Where-Object { $_.path -like '*selflist' }).Count
+  Set-Content -LiteralPath $selfList -Value $dir -NoNewline
+  Assert (WaitUntil { @(Events 'self_list').Count -gt 0 } 90) 'no self_list result within 90 s'
+  $e = @(Events 'self_list')[-1]
+  $asked = @(Events 'fetch_placeholders' | Where-Object { $_.path -like '*selflist' }).Count - $before
+  $s = State $dir
+  "entries=$($e.entries) err=$($e.err) ms=$($e.ms) fetch_placeholders_for_it=$asked partial_after=$($s.partial)"
 }
 Check 'a listed file is a placeholder without its bytes' {
   $s = State (Join-Path $root 'hello.txt')
@@ -187,6 +231,27 @@ Check 'always keep (CfHydratePlaceholder from the provider process)' {
   Cf hydrate $p
   $s = State $p; Assert ($s.on_disk -eq (Get-Item -LiteralPath $p).Length) "on_disk $($s.on_disk)"
   'ok'
+}
+Check 'hydrate from the provider''s own process (what "Always keep" will do)' {
+  $p = Join-Path $root 'docs\nested\deep.txt'
+  Cf dehydrate $p
+  Set-Content -LiteralPath $selfHydrate -Value $p -NoNewline
+  Assert (WaitUntil { @(Events 'self_hydrate').Count -gt 0 } 90) 'no self_hydrate result within 90 s'
+  $e = @(Events 'self_hydrate')[-1]
+  Assert ($e.err -eq '<nil>') "self hydrate failed: $($e.err)"
+  $s = State $p; Assert ($s.on_disk -gt 0) "on_disk $($s.on_disk)"
+  "$($e.ms) ms"
+}
+Check 'free up space from the provider''s own process (what the engine does after "Free up space")' {
+  $p = Join-Path $root 'docs\a.txt'
+  [void](Hash $p)
+  $s = State $p; Assert ($s.on_disk -gt 0) "not downloaded first: on_disk $($s.on_disk)"
+  Set-Content -LiteralPath $selfDehydrate -Value $p -NoNewline
+  Assert (WaitUntil { @(Events 'self_dehydrate').Count -gt 0 } 90) 'no self_dehydrate result within 90 s'
+  $e = @(Events 'self_dehydrate')[-1]
+  Assert ($e.err -eq '<nil>') "self dehydrate failed: $($e.err)"
+  $s = State $p; Assert ($s.on_disk -eq 0) "on_disk $($s.on_disk) after"
+  "$($e.ms) ms"
 }
 Check 'attrib +P / +U set the pin attributes Explorer uses' -Info {
   $p = Join-Path $root 'docs\a.txt'
@@ -286,6 +351,28 @@ Check 'reading with the provider stopped fails, not hangs' -Info {
 }
 
 # ---- unregister -----------------------------------------------------------------
+# What `filex sync on-demand unregister` and the uninstaller do before the
+# registration goes (cloudfiles.Release), with no provider connected.
+Check 'release: what was downloaded stays as ordinary files, the rest goes' {
+  $dry = Cf release -root $root -n | Out-String | ConvertFrom-Json
+  $r = Cf release -root $root | Out-String | ConvertFrom-Json
+  foreach ($n in 'hello.txt', 'random-10m.bin', 'docs\nested\deep.txt') {
+    $p = Join-Path $root $n
+    Assert (Test-Path -LiteralPath $p) "$n (downloaded) is gone"
+    Assert (-not (State $p).placeholder) "$n is still a placeholder"
+    Assert ((Hash $p) -eq $srcHash[$n]) "$n bytes differ"
+  }
+  Assert (Test-Path -LiteralPath (Join-Path $root 'edit-me.txt')) 'edit-me.txt (changed here) is gone'
+  Assert (Test-Path -LiteralPath (Join-Path $root 'new-here.txt')) 'new-here.txt (made here) is gone'
+  Assert (-not (Test-Path -LiteralPath (Join-Path $root 'many\f150.txt'))) 'many\f150.txt (only on the server) is still here'
+  $left = @(Get-ChildItem -LiteralPath $root -Recurse -Force | ForEach-Object FullName)
+  $ph = @()
+  if ($left.Count) { $ph = @((Cf state @left | Out-String | ConvertFrom-Json) | Where-Object { $_.placeholder }) }
+  Assert ($ph.Count -eq 0) "still placeholders: $(($ph | ForEach-Object path) -join ', ')"
+  $c = ($r.counts.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+  $d = ($dry.counts.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+  "dry run: $d; done: $c; $($left.Count) items left"
+}
 if ($Register -eq 'winrt') {
   Check 'unregister' { Cf unregister -id $id; $r = Cf registered -id $id | Out-String | ConvertFrom-Json; Assert (-not $r.registered) 'still registered'; 'ok' }
   Check 'registry key removed' { Assert (-not (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$id")) 'still there'; 'ok' }

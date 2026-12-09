@@ -78,6 +78,9 @@ jobs:
           exit 0
       - name: spike checks
         shell: pwsh
+        # Below the job's 30: a check that hangs ends here, and the logs,
+        # the screenshots and the results written so far are still kept.
+        timeout-minutes: 22
         run: ./spike.ps1 -Exe "$env:GITHUB_WORKSPACE\cfspike.exe" -Populate ${{ matrix.populate }} -Register ${{ matrix.register }}
       - name: keep logs and screenshots
         if: always()

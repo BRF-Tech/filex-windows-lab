@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/BRF-Tech/filex-windows-lab/cloudfiles"
@@ -26,6 +27,11 @@ func run(cmd string, args []string) error {
 			out["supported_error"] = err.Error()
 		} else {
 			out["supported"] = true
+		}
+		if m, err := cloudfiles.ProcessPlaceholderMode(); err != nil {
+			out["placeholder_mode_error"] = err.Error()
+		} else {
+			out["placeholder_mode"] = m
 		}
 		printJSON(out)
 		return nil
@@ -67,6 +73,9 @@ func run(cmd string, args []string) error {
 		logPath := fs.String("log", "", "JSON lines log (stderr as well)")
 		delay := fs.Duration("delay", 0, "pause before each block sent (to test cancellation)")
 		limit := fs.Duration("for", 10*time.Minute, "longest run")
+		selfHydrate := fs.String("selfhydrate", "", "file that, when it appears, names a path this process hydrates itself (CfHydratePlaceholder from the provider's own process)")
+		selfDehydrate := fs.String("selfdehydrate", "", "file that, when it appears, names a path this process frees itself (CfDehydratePlaceholder from the provider's own process, as the engine does)")
+		selfList := fs.String("selflist", "", "file that, when it appears, names a folder this process lists itself (does a listing from the provider's own process make Windows ask it for the folder?)")
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
@@ -105,6 +114,39 @@ func run(cmd string, args []string) error {
 				lg.event("time_limit", "for", limit.String())
 				break wait
 			case <-tick.C:
+				if *selfHydrate != "" {
+					if b, err := os.ReadFile(*selfHydrate); err == nil {
+						_ = os.Remove(*selfHydrate)
+						target := strings.TrimSpace(string(b))
+						go func() {
+							t0 := time.Now()
+							err := cloudfiles.Hydrate(target)
+							lg.event("self_hydrate", "path", target, "ms", time.Since(t0).Milliseconds(), "err", fmt.Sprint(err))
+						}()
+					}
+				}
+				if *selfDehydrate != "" {
+					if b, err := os.ReadFile(*selfDehydrate); err == nil {
+						_ = os.Remove(*selfDehydrate)
+						target := strings.TrimSpace(string(b))
+						go func() {
+							t0 := time.Now()
+							err := cloudfiles.Dehydrate(target)
+							lg.event("self_dehydrate", "path", target, "ms", time.Since(t0).Milliseconds(), "err", fmt.Sprint(err))
+						}()
+					}
+				}
+				if *selfList != "" {
+					if b, err := os.ReadFile(*selfList); err == nil {
+						_ = os.Remove(*selfList)
+						target := strings.TrimSpace(string(b))
+						go func() {
+							t0 := time.Now()
+							entries, err := os.ReadDir(target)
+							lg.event("self_list", "path", target, "entries", len(entries), "ms", time.Since(t0).Milliseconds(), "err", fmt.Sprint(err))
+						}()
+					}
+				}
 				if *stop != "" {
 					if _, err := os.Stat(*stop); err == nil {
 						break wait
@@ -114,6 +156,25 @@ func run(cmd string, args []string) error {
 		}
 		err = conn.Close()
 		lg.event("closed", "err", fmt.Sprint(err))
+		return err
+
+	case "release":
+		root := fs.String("root", "", "sync root folder (no provider connected)")
+		dry := fs.Bool("n", false, "only say what would happen")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		counts := map[string]int{}
+		items := []map[string]string{}
+		err := cloudfiles.Release(*root, *dry, func(what, path string) {
+			counts[what]++
+			items = append(items, map[string]string{"what": what, "path": path})
+		})
+		out := map[string]any{"counts": counts, "items": items, "dry_run": *dry}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		printJSON(out)
 		return err
 
 	case "state":

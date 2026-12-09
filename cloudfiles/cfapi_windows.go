@@ -5,6 +5,7 @@ package cloudfiles
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -31,7 +32,67 @@ var (
 	procCfGetPlatformInfo                     = modcldapi.NewProc("CfGetPlatformInfo")
 	procCfRegisterSyncRoot                    = modcldapi.NewProc("CfRegisterSyncRoot")
 	procCfUnregisterSyncRoot                  = modcldapi.NewProc("CfUnregisterSyncRoot")
+	procCfRevertPlaceholder                   = modcldapi.NewProc("CfRevertPlaceholder")
 )
+
+// The placeholder compatibility mode (ntdll, Windows 10 1709 and later).
+var (
+	modntdll = windows.NewLazySystemDLL("ntdll.dll")
+
+	procRtlSetThreadPlaceholderCompatibilityMode    = modntdll.NewProc("RtlSetThreadPlaceholderCompatibilityMode")
+	procRtlQueryProcessPlaceholderCompatibilityMode = modntdll.NewProc("RtlQueryProcessPlaceholderCompatibilityMode")
+)
+
+// PHCM_* values.
+const (
+	phcmApplicationDefault  = 0
+	phcmDisguisePlaceholder = 1
+	phcmExposePlaceholders  = 2
+)
+
+// exposed runs f on one OS thread that sees placeholders as what they are.
+//
+// ⚠ A process whose manifest does not name Windows 10 1803 or later (every
+// Go program) sees placeholders DISGUISED: no FILE_ATTRIBUTE_REPARSE_POINT
+// and no reparse tag, so every placeholder, the sync root included, reads
+// as an ordinary file and GetState says "not a placeholder" (lab run 2,
+// 2026-12-09: all seven jobs). Only this thread is switched, and only while
+// f runs: Go's os package reports a reparse point that is not a link as
+// ModeIrregular, so the rest of the process keeps the disguise and keeps
+// seeing ordinary files and folders.
+func exposed(f func()) {
+	if procRtlSetThreadPlaceholderCompatibilityMode.Find() != nil {
+		f()
+		return
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	r, _, _ := procRtlSetThreadPlaceholderCompatibilityMode.Call(phcmExposePlaceholders)
+	if prev := int8(r); prev >= 0 {
+		defer procRtlSetThreadPlaceholderCompatibilityMode.Call(uintptr(prev))
+	}
+	f()
+}
+
+// ProcessPlaceholderMode is the process's placeholder compatibility mode:
+// "default", "disguise" or "expose" (what a placeholder looks like to code
+// outside this package).
+func ProcessPlaceholderMode() (string, error) {
+	if err := procRtlQueryProcessPlaceholderCompatibilityMode.Find(); err != nil {
+		return "", fmt.Errorf("%w (%v)", ErrUnsupported, err)
+	}
+	r, _, _ := procRtlQueryProcessPlaceholderCompatibilityMode.Call()
+	switch m := int8(r); m {
+	case phcmApplicationDefault:
+		return "default", nil
+	case phcmDisguisePlaceholder:
+		return "disguise", nil
+	case phcmExposePlaceholders:
+		return "expose", nil
+	default:
+		return "", fmt.Errorf("cloudfiles: placeholder compatibility mode %d", m)
+	}
+}
 
 // HRESULTError is a failing HRESULT that is not a plain Win32 error.
 type HRESULTError uint32

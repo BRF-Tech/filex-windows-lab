@@ -109,24 +109,30 @@ func open(path string, write bool) (windows.Handle, error) {
 	return h, nil
 }
 
-func withHandle(path string, write bool, what string, f func(windows.Handle) uintptr) error {
+func withHandle(path string, write bool, what string, f func(windows.Handle) uintptr) (err error) {
 	if err := loadAPI(); err != nil {
 		return err
 	}
-	h, err := open(path, write)
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(h)
-	if err := hresult(f(h)); err != nil {
-		return fmt.Errorf("cloudfiles: %s %s: %w", what, path, err)
-	}
-	return nil
+	exposed(func() {
+		h, oerr := open(path, write)
+		if oerr != nil {
+			err = oerr
+			return
+		}
+		defer windows.CloseHandle(h)
+		if herr := hresult(f(h)); herr != nil {
+			err = fmt.Errorf("cloudfiles: %s %s: %w", what, path, herr)
+		}
+	})
+	return err
 }
 
 // UpdatePlaceholder gives the placeholder at path new metadata and identity
 // (the server copy changed).
 func UpdatePlaceholder(path string, p Placeholder, opt UpdateOptions) error {
+	if p.Name == "" {
+		p.Name = "-" // the name is not part of an update; validate the rest
+	}
 	if err := p.validate(); err != nil {
 		return err
 	}
@@ -141,14 +147,22 @@ func UpdatePlaceholder(path string, p Placeholder, opt UpdateOptions) error {
 	if opt.ClearInSync {
 		flags |= cfUpdateFlagClearInSync
 	}
+	if opt.Populated {
+		flags |= cfUpdateFlagDisableOnDemandPopulation
+	}
 	id := append([]byte(nil), p.Identity...)
 	var idPtr unsafe.Pointer
 	if len(id) > 0 {
 		idPtr = unsafe.Pointer(&id[0])
 	}
+	metaPtr := unsafe.Pointer(&meta)
+	if opt.KeepMetadata {
+		metaPtr = nil
+	}
 	return withHandle(path, true, "update placeholder", func(h windows.Handle) uintptr {
 		var usn int64
-		r, _, _ := procCfUpdatePlaceholder.Call(uintptr(h), uintptr(unsafe.Pointer(&meta)), uintptr(idPtr), uintptr(len(id)), 0, 0, flags, uintptr(unsafe.Pointer(&usn)), 0)
+		r, _, _ := procCfUpdatePlaceholder.Call(uintptr(h), uintptr(metaPtr), uintptr(idPtr), uintptr(len(id)), 0, 0, flags, uintptr(unsafe.Pointer(&usn)), 0)
+		runtime.KeepAlive(&meta)
 		runtime.KeepAlive(id)
 		return r
 	})
@@ -234,10 +248,15 @@ type fileAttributeTagInfo struct {
 
 // GetState reads what path is as far as the platform is concerned. It
 // never hydrates.
-func GetState(path string) (State, error) {
+func GetState(path string) (st State, err error) {
 	if err := loadAPI(); err != nil {
 		return State{}, err
 	}
+	exposed(func() { st, err = getState(path) })
+	return st, err
+}
+
+func getState(path string) (State, error) {
 	h, err := open(path, false)
 	if err != nil {
 		return State{}, err

@@ -2,6 +2,8 @@
 
 package cloudfiles
 
+import "context"
+
 // Everywhere but 64-bit Windows: the same API, reporting ErrUnsupported.
 
 // Conn is a connection to a sync root; there is none here.
@@ -25,3 +27,8 @@ func Dehydrate(string) error                                     { return ErrUns
 func Convert(string, []byte, bool, bool) error                   { return ErrUnsupported }
 func GetState(string) (State, error)                             { return State{}, ErrUnsupported }
 func PlatformVersion() (uint32, uint32, uint32, error)           { return 0, 0, 0, ErrUnsupported }
+func ProcessPlaceholderMode() (string, error)                    { return "", ErrUnsupported }
+func Revert(string) error                                        { return ErrUnsupported }
+func UserSID() (string, error)                                   { return "", ErrUnsupported }
+func WatchTree(context.Context, string, func(string)) error      { return ErrUnsupported }
+func FileSystem(string) (string, error)                          { return "", ErrUnsupported }

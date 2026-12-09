@@ -247,6 +247,11 @@ type UpdateOptions struct {
 	// MarkInSync / ClearInSync set the in-sync state with the update.
 	MarkInSync  bool
 	ClearInSync bool
+	// KeepMetadata leaves size, times and attributes as they are and
+	// changes only the identity (and the flags above).
+	KeepMetadata bool
+	// Populated marks a folder fully listed: Windows stops asking for it.
+	Populated bool
 }
 
 // Pin is a placeholder's pin state (CF_PIN_STATE).

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -417,10 +418,16 @@ func (c *Conn) execute(typ int32, req *Request, params unsafe.Pointer) error {
 	return hresult(r)
 }
 
+// ack answers a notification. Each answer is logged, done or not: a
+// caller of CfDehydratePlaceholder waited 20 minutes on one (lab run 2) and
+// the log could not say whether the answer had been sent.
 func (c *Conn) ack(event string, typ int32, req *Request, params unsafe.Pointer) {
+	start := time.Now()
 	if err := c.execute(typ, req, params); err != nil {
-		c.log(event+"_failed", "path", req.Path, "err", err.Error())
+		c.log(event+"_failed", "path", req.Path, "err", err.Error(), "ms", time.Since(start).Milliseconds())
+		return
 	}
+	c.log(event, "path", req.Path, "ms", time.Since(start).Milliseconds())
 }
 
 func (c *Conn) startFetchData(req *Request, offset, length int64) {

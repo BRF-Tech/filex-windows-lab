@@ -48,8 +48,13 @@ type DataWriter struct {
 	closed   bool
 }
 
-// newDataWriter is the writer for [offset, offset+length) of a file of
-// fileSize bytes; transfer is called with each block in order.
+// NewDataWriter is the writer for [offset, offset+length) of a file of
+// fileSize bytes; transfer is called with each block in order. The
+// connection makes one per FETCH_DATA; a provider's tests make their own.
+func NewDataWriter(offset, length, fileSize int64, block int, transfer func(int64, []byte) error) (*DataWriter, error) {
+	return newDataWriter(offset, length, fileSize, block, transfer)
+}
+
 func newDataWriter(offset, length, fileSize int64, block int, transfer func(int64, []byte) error) (*DataWriter, error) {
 	offset, length, err := clampRange(offset, length, fileSize)
 	if err != nil {
