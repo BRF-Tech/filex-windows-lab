@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -183,7 +185,22 @@ func odRootID(p filesync.Pair) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return cloudfiles.RootID(onDemandProvider, sid, p.ID)
+	return odRootIDFor(sid, p)
+}
+
+// odRootIDFor names the registration after the pair and its folder. Pair
+// ids are numbered per sync store (pair-1, pair-2, ...), and two stores of
+// one Windows account (FILEX_SYNC_DIR, a second account's CLI) had the same
+// id for different folders: the second folder was taken for registered and
+// never connected (Windows lab e2e, #432). The folder's path, hashed so the
+// id names no person, tells them apart; the same pair in the same folder
+// keeps its id whichever copy of filex reads it (the ownership rule).
+func odRootIDFor(sid string, p filesync.Pair) (string, error) {
+	// Windows paths: one case, one separator, no trailing one (the tests
+	// run on Linux too, where filepath would not know the backslash).
+	key := strings.TrimRight(strings.ToLower(strings.ReplaceAll(p.Local, "/", `\`)), `\`)
+	sum := sha256.Sum256([]byte(key))
+	return cloudfiles.RootID(onDemandProvider, sid, p.ID+"-"+hex.EncodeToString(sum[:4]))
 }
 
 // odDisplayName is the folder's name in Explorer's navigation pane. It is
@@ -569,13 +586,17 @@ type odStatus struct {
 	Local      string `json:"local"`
 	Remote     string `json:"remote"`
 	Registered bool   `json:"registered"`
-	Waiting    int    `json:"waiting"` // changes made here not yet on the server
-	Error      string `json:"error,omitempty"`
+	// RootID is the registration's id (HKLM\...\SyncRootManager\<id>).
+	RootID  string `json:"root_id,omitempty"`
+	Waiting int    `json:"waiting"` // changes made here not yet on the server
+	Error   string `json:"error,omitempty"`
 }
 
 func odStatusOf(st *filesync.Store, p filesync.Pair) odStatus {
 	s := odStatus{Pair: p.ID, Local: p.Local, Remote: p.Remote}
-	if id, err := odRootID(p); err != nil {
+	id, err := odRootID(p)
+	s.RootID = id
+	if err != nil {
 		s.Error = err.Error()
 	} else if ok, err := cloudfiles.Registered(id); err != nil {
 		s.Error = err.Error()

@@ -85,7 +85,14 @@ function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA25
 function ShellVerb([string]$Path, [string]$Verb) {
   "$(Run 'pwsh' @('-NoProfile', '-STA', '-File', (Join-Path $PSScriptRoot 'verb.ps1'), '-Path', $Path, '-Verb', $Verb) 40)".Trim()
 }
-function RootReg([string]$Pair) { Cf registered -id "filex!$sid!$Pair" | Out-String | ConvertFrom-Json }
+# The registration id of a pair, as filex names it (sync on-demand status).
+function RootId([string]$Pair) {
+  $st = @(Fx sync on-demand status --json | Out-String | ConvertFrom-Json)
+  $id = @($st | Where-Object { $_.pair -eq $Pair } | ForEach-Object { $_.root_id })[0]
+  if (-not $id) { throw "no root id for $Pair in: $($st | ConvertTo-Json -Compress)" }
+  $id
+}
+function RootReg([string]$Id) { Cf registered -id $Id | Out-String | ConvertFrom-Json }
 function Api([string]$Method, [string]$Path, $Body = $null, [string]$Token = $script:adminToken) {
   $h = @{ Authorization = "Bearer $Token" }
   if ($null -eq $Body) { return Invoke-RestMethod -Method $Method -Uri "$url$Path" -Headers $h -TimeoutSec 30 }
@@ -96,7 +103,7 @@ function ServerHas([string]$Remote) {
   $name = $Remote.Substring($Remote.LastIndexOf('/') + 1)
   $l = Fx client ls --json $dir | Out-String | ConvertFrom-Json
   $items = if ($l.PSObject.Properties['files']) { @($l.files) } elseif ($l -is [array]) { @($l) } else { @() }
-  @($items | Where-Object { $_.basename -eq $name -or $_.name -eq $name }).Count -gt 0
+  @($items | Where-Object { $_.basename -eq $name }).Count -gt 0
 }
 
 # ---- sync run: started, its events, stopped --------------------------------
@@ -202,10 +209,11 @@ Check 'sync add --on-demand registers the folder' {
   $script:pair = @($pairs | Where-Object { $_.on_demand -or $_.OnDemand })[0]
   Assert ([bool]$script:pair) "no on-demand pair in: $(($pairs | ConvertTo-Json -Compress -Depth 3))"
   $script:pairId = if ($script:pair.PSObject.Properties['id']) { $script:pair.id } else { $script:pair.ID }
-  $r = RootReg $script:pairId
+  $script:rootId = RootId $script:pairId
+  $r = RootReg $script:rootId
   Assert $r.registered 'not registered'
   Assert ($r.auto_dehydrate -eq ($Auto -eq '1')) "auto_dehydrate=$($r.auto_dehydrate), wanted $Auto"
-  "pair $($script:pairId); auto_dehydrate=$($r.auto_dehydrate)"
+  "pair $($script:pairId), root $($script:rootId); auto_dehydrate=$($r.auto_dehydrate)"
 }
 $run = StartRun
 Check 'sync run --watch --json connects the folder' { $e = WaitEvent 'ondemand.connected'; "connected: $($e.message)" }
@@ -353,7 +361,7 @@ if ($Auto -eq '0') {
     $p = StartRun
     try {
       [void](WaitEvent 'ondemand.connected')
-      $r = RootReg $script:pairId
+      $r = RootReg $script:rootId
       $s = State (Join-Path $f 'hello.txt')
       $rs = State $od
       Assert $r.auto_dehydrate 'still registered without auto-dehydration'
@@ -375,9 +383,9 @@ Check 'sync remove: downloaded files stay as ordinary files, the rest goes, the 
   }
   Assert ((Hash (Join-Path $f 'hello.txt')) -eq $seedHash['hello.txt']) 'hello.txt differs'
   Assert (-not (Test-Path -LiteralPath (Join-Path $f 'never.txt'))) 'never.txt (never opened) is still here'
-  $r = RootReg $script:pairId
+  $r = RootReg $script:rootId
   Assert (-not $r.registered) 'still registered'
-  Assert (-not (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\filex!$sid!$($script:pairId)")) 'registry key still there'
+  Assert (-not (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$($script:rootId)")) 'registry key still there'
   "$(($dry -split "`n").Count) dry-run lines; $($o.Trim() -replace '\s+', ' ')"
 }
 

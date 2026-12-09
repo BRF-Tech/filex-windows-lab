@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -59,6 +60,22 @@ func TestOnDemand_ErrorsSorted(t *testing.T) {
 	got := odErr(plain)
 	require.Equal(t, plain, got, "a network error is one to try again")
 	require.False(t, errors.Is(odErr(api(http.StatusBadGateway)), ondemand.ErrRefused))
+}
+
+// Two sync stores of one Windows account number their pairs alike: the
+// same pair id in two folders must not name one registration (#432).
+func TestOnDemand_RootIDsTellFoldersApart(t *testing.T) {
+	const sid = "S-1-5-21-1-2-3-1001"
+	a, err := odRootIDFor(sid, filesync.Pair{ID: "pair-1", Local: `D:\fx\od`})
+	require.NoError(t, err)
+	b, err := odRootIDFor(sid, filesync.Pair{ID: "pair-1", Local: `D:\fx\od-bob`})
+	require.NoError(t, err)
+	require.NotEqual(t, a, b, "same pair id, two folders")
+	again, err := odRootIDFor(sid, filesync.Pair{ID: "pair-1", Local: `d:\FX\od\`})
+	require.NoError(t, err)
+	require.Equal(t, a, again, "the same folder, written another way, is the same registration")
+	require.True(t, strings.HasPrefix(a, "filex!"+sid+"!pair-1-"), a)
+	require.NotContains(t, strings.ToLower(a), "od", "the id names no folder")
 }
 
 // A root an older filex registered with another policy is registered
