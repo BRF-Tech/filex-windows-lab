@@ -45,6 +45,8 @@ func run(cmd string, args []string) error {
 		low := fs.Bool("low", false, "CfRegisterSyncRoot only (no Explorer entry)")
 		autoDehydrate := fs.Bool("autodehydrate", false, "let Windows free in-sync files without the provider (AutoDehydrationAllowed)")
 		linger := fs.Duration("linger", 0, "unregister: wait this long after the call before exiting")
+		lookupFirst := fs.Bool("lookup-first", false, "unregister: look the root up first, in this process (what filex's removal does)")
+		settle := fs.Duration("settle", 0, "unregister: with -lookup-first, wait this long between the look-up and the call")
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
@@ -68,6 +70,10 @@ func run(cmd string, args []string) error {
 			// sometimes ends with 0xC0000409 after the registration is gone
 			// (#432), and stderr shows whether that was inside the call or
 			// after it returned.
+			if *lookupFirst {
+				_, _, _ = cloudfiles.Registration(*id)
+				time.Sleep(*settle)
+			}
 			fmt.Fprintln(os.Stderr, "unregister: calling")
 			err := cloudfiles.Unregister(*id)
 			fmt.Fprintf(os.Stderr, "unregister: returned %v\n", err)

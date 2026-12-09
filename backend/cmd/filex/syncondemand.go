@@ -577,6 +577,13 @@ func odRelease(p filesync.Pair, dryRun bool, say func(what, path string)) error 
 	if dryRun {
 		return nil
 	}
+	// A removal that stopped after this point - on arm64 the process can
+	// end inside Unregister once the registration is gone (#432) - is
+	// finished by running it again: Release finds nothing left to turn
+	// into ordinary files, and the registration is already gone.
+	if found, err := cloudfiles.Registered(id); err == nil && !found {
+		return nil
+	}
 	return cloudfiles.Unregister(id)
 }
 

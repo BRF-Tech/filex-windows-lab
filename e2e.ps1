@@ -191,34 +191,46 @@ Set-ItemProperty -Path $wer -Name DumpFolder -Value $dumps -Type ExpandString
 Set-ItemProperty -Path $wer -Name DumpType -Value 1 -Type DWord
 Set-ItemProperty -Path $wer -Name DumpCount -Value 5 -Type DWord
 $stressStart = Get-Date
-Check 'register + unregister, 60 times, each in a process of its own: the registration goes' {
-  $codes = @{}
-  $left = 0
-  for ($i = 0; $i -lt 60; $i++) {
-    foreach ($cmd in @(@('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'), @('unregister', '-id', "cfspike!$sid!stress", '-linger', '500ms'))) {
-      $c = CfExit $cmd
+# Where it stops (lab run 48277340032, cdb): windows.storage's
+# CSyncRootManagerStatics::Unregister -> Windows_FileExplorer_Common
+# CSyncRootManagerCache::RemoveStorageProviderInfo ->
+# SetSyncRootManagerRegistryUpdateEvent -> SetEvent fails with
+# ERROR_INVALID_HANDLE -> WIL fail-fast (FAST_FAIL_FATAL_APP_EXIT). Three
+# ways of calling it, 60 fresh processes each: does looking the root up
+# first (what filex's removal does) or letting the process settle change it?
+$variants = [ordered]@{
+  'plain' = @()
+  'looked up first' = @('-lookup-first')
+  'looked up first, 1 s before the call' = @('-lookup-first', '-settle', '1s')
+}
+foreach ($v in $variants.Keys) {
+  Check "register + unregister ($v), 60 times, each in a process of its own: the registration goes" {
+    $codes = @{}
+    $left = 0
+    for ($i = 0; $i -lt 60; $i++) {
+      [void](CfExit @('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'))
+      $c = CfExit (@('unregister', '-id', "cfspike!$sid!stress", '-linger', '500ms') + $variants[$v])
       if ($c -ne 0) {
-        $where = if ($script:cfLastErr -match 'unregister: lingered') { 'at exit, 500 ms after the call' } elseif ($script:cfLastErr -match 'unregister: returned') { 'within 500 ms after the call returned' } elseif ($script:cfLastErr -match 'unregister: calling') { 'inside the call' } else { '' }
-        $codes["$($cmd[0]) $('0x{0:X8}' -f ([int64]$c -band 0xFFFFFFFF)) $where".Trim()] += 1
+        $where = if ($script:cfLastErr -match 'unregister: lingered') { 'at exit, 500 ms after the call' } elseif ($script:cfLastErr -match 'unregister: returned') { 'within 500 ms after the call returned' } elseif ($script:cfLastErr -match 'unregister: calling') { 'inside the call' } else { 'before the call' }
+        $codes["0x$('{0:X8}' -f ([int64]$c -band 0xFFFFFFFF)) $where"] += 1
       }
+      if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { $left++ }
     }
-    if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { $left++ }
+    $said = ($codes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', '
+    Assert ($left -eq 0) "still registered after $left of 60 unregisters; exits: $said"
+    "$(if ($said) { "non-zero exits: $said" } else { 'every exit 0' }); registration gone after all 60"
   }
-  $said = ($codes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', '
-  $script:unregCodes = $said
-  Assert ($left -eq 0) "still registered after $left of 60 unregisters; exits: $said"
-  "$(if ($said) { "non-zero exits: $said" } else { 'every exit 0' }); registration gone after all 60"
 }
 # The same unregister under cdb, until one crashes: the debugger stops at
 # the fail-fast and prints every thread's stack (symbols from Microsoft's
 # symbol server, cached for the job).
 Check 'an unregister that crashes, under cdb: every thread''s stack' -Info {
-  $cdb = @('C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe', 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe') |
+  $cdb = @("C:\Program Files (x86)\Windows Kits\10\Debuggers\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' })\cdb.exe") |
     Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
   if (-not $cdb) { return 'no cdb on this runner' }
   $sym = "srv*$(Join-Path $Base 'symcache')*https://msdl.microsoft.com/download/symbols"
   $txt = Join-Path $Out 'crash-unregister-cdb.txt'
-  for ($i = 1; $i -le 60; $i++) {
+  for ($i = 1; $i -le 30; $i++) {
     [void](CfExit @('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'))
     $log = & $cdb -g -G -y $sym -c '.lastevent; .exr -1; ~*k 60; lm; q' $Cfspike unregister -id "cfspike!$sid!stress" 2>&1 | Out-String
     if ($log -match 'c0000409|Security check failure|stack buffer overrun|Unknown exception') {
@@ -229,7 +241,7 @@ Check 'an unregister that crashes, under cdb: every thread''s stack' -Info {
     }
     if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { [void](CfExit @('unregister', '-id', "cfspike!$sid!stress")) }
   }
-  'no crash in 60 tries under cdb'
+  'no crash in 30 tries under cdb'
 }
 Check 'where a crashed cfspike stopped (Application log, minidumps)' -Info {
   $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $stressStart } -ErrorAction SilentlyContinue |
@@ -243,7 +255,7 @@ Check 'where a crashed cfspike stopped (Application log, minidumps)' -Info {
   })
   $ev | ForEach-Object { $_.Message } | Set-Content -LiteralPath (Join-Path $Out 'crash-application-log.txt')
   $dmp = @(Get-ChildItem -LiteralPath $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
-  $cdb = @('C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe', 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe') |
+  $cdb = @("C:\Program Files (x86)\Windows Kits\10\Debuggers\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' })\cdb.exe") |
     Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
   $stack = ''
   if ($dmp.Count -and $cdb) {
