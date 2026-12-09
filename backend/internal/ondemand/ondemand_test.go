@@ -305,8 +305,16 @@ func TestEditAgainstServerChangeKeepsBoth(t *testing.T) {
 	g.read("doc.txt")
 	g.r.put("doc.txt", "server edit")
 	g.f.edit(t, g.path("doc.txt"), "local edit")
-	now = func() time.Time { return time.Date(2026, 12, 9, 10, 30, 0, 0, time.UTC) }
+	at := time.Date(2026, 12, 9, 10, 30, 0, 0, time.UTC)
+	now = func() time.Time { return at }
 	defer func() { now = time.Now }()
+	// The edit must be settled by the clock the engine reads, the fixed one
+	// that names the conflict copy. edit() dates it an hour before the wall
+	// clock, which from 11:30 UTC on 2026-12-09 lay ahead of that fixed
+	// clock: the engine left the edit alone as written a moment ago, and the
+	// test went red with nothing uploaded beside the server's version.
+	old := at.Add(-time.Hour)
+	_ = os.Chtimes(g.path("doc.txt"), old, old)
 	g.tick(false)
 	g.tick(false)
 	srv, _ := g.r.get("doc.txt")

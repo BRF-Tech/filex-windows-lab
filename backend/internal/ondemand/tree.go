@@ -405,15 +405,25 @@ func (p *Provider) uploadFolder(ctx context.Context, lc local) {
 		p.report(Event{Code: "ondemand.upload_failed", Path: lc.path, Params: map[string]any{"error": err.Error()}})
 		return
 	}
-	b, err := Identity{Name: lc.name, Dir: true}.Encode()
-	if err != nil {
-		return
-	}
-	if err := p.P.Convert(lc.path, b, true, false); err != nil {
-		p.report(Event{Code: "ondemand.convert_failed", Path: lc.path, Params: map[string]any{"error": err.Error()}})
+	if !p.convertFolder(lc) {
 		return
 	}
 	p.report(Event{Code: "ondemand.uploaded", Path: lc.path, Params: map[string]any{"dir": true}})
+}
+
+// convertFolder makes the ordinary folder lc a placeholder whose listing is
+// here, named lc.name; false (said as ondemand.convert_failed when Windows
+// refuses) leaves it as it was.
+func (p *Provider) convertFolder(lc local) bool {
+	b, err := Identity{Name: lc.name, Dir: true}.Encode()
+	if err != nil {
+		return false
+	}
+	if err := p.P.Convert(lc.path, b, true, false); err != nil {
+		p.report(Event{Code: "ondemand.convert_failed", Path: lc.path, Params: map[string]any{"error": err.Error()}})
+		return false
+	}
+	return true
 }
 
 // uploadNew uploads a file made here; a name the server already has keeps
@@ -597,12 +607,7 @@ func (p *Provider) Populate(ctx context.Context, dir string) error {
 // reported once.
 func (p *Provider) storageFolder(ctx context.Context, lc local) {
 	if lc.info.IsDir() && p.isStorage(ctx, lc.name) {
-		b, err := Identity{Name: lc.name, Dir: true}.Encode()
-		if err != nil {
-			return
-		}
-		if err := p.P.Convert(lc.path, b, true, false); err != nil {
-			p.report(Event{Code: "ondemand.convert_failed", Path: lc.path, Params: map[string]any{"error": err.Error()}})
+		if !p.convertFolder(lc) {
 			return
 		}
 		p.report(Event{Code: "ondemand.storage_adopted", Path: lc.path})
