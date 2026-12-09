@@ -69,10 +69,13 @@ jobs:
         run: go build -trimpath -o cfspike.exe ./cloudfiles/cfspike
       - name: the runner's session, for the record
         shell: pwsh
+        continue-on-error: true
         run: |
           whoami /user
+          # query user exits 1 even when it prints the session: for the record only.
           query user 2>&1 | Out-String
           Get-Process explorer -ErrorAction SilentlyContinue | Select-Object Id, SessionId, MainWindowTitle | Format-Table | Out-String
+          exit 0
       - name: spike checks
         shell: pwsh
         run: ./spike.ps1 -Exe "$env:GITHUB_WORKSPACE\cfspike.exe" -Populate ${{ matrix.populate }} -Register ${{ matrix.register }}
