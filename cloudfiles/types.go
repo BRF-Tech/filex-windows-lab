@@ -202,7 +202,6 @@ type SyncRoot struct {
 // RootInfo is what Registration reads back of a registered root.
 type RootInfo struct {
 	AutoDehydrate bool
-	Version       string
 }
 
 // RootID builds a sync root id. The platform requires the three parts

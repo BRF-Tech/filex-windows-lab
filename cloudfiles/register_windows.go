@@ -142,8 +142,25 @@ func buffer(b []byte) (*streams.IBuffer, error) {
 
 // Register registers r with Explorer (or updates the registration with the
 // same id). The folder must exist, be on NTFS and not be under %TEMP%.
+//
+// Registering again over a root Windows had listed in full marks the root
+// as never listed (lab run 6): Release would then leave every placeholder
+// under it, and Windows would ask for the root's listing again. The root
+// keeps the state it had.
 func Register(r SyncRoot) error {
-	return bounded(OpLimit, "register "+r.ID, func() error { return register(r) })
+	return bounded(OpLimit, "register "+r.ID, func() error {
+		before, berr := getState(r.Path)
+		if err := register(r); err != nil {
+			return err
+		}
+		if berr != nil || !before.Placeholder || before.Partial {
+			return nil
+		}
+		if after, err := getState(r.Path); err == nil && after.Partial {
+			return UpdatePlaceholder(r.Path, Placeholder{}, UpdateOptions{KeepMetadata: true, Populated: true})
+		}
+		return nil
+	})
 }
 
 func register(r SyncRoot) error {
@@ -243,8 +260,11 @@ func Registered(id string) (found bool, err error) {
 	return found, err
 }
 
+// registered asks only whether the id is there: it runs right after an
+// unregister too, when reading anything more of a root on its way out once
+// ended the process (0xC0000409, arm64, lab run 6).
 func registered(id string) (bool, error) {
-	_, found, err := lookUp(id)
+	_, found, err := lookUp(id, false)
 	return found, err
 }
 
@@ -253,13 +273,13 @@ func registered(id string) (bool, error) {
 // older one left with other policies.
 func Registration(id string) (info RootInfo, found bool, err error) {
 	err = bounded(OpLimit, "look up "+id, func() (e error) {
-		info, found, e = lookUp(id)
+		info, found, e = lookUp(id, true)
 		return e
 	})
 	return info, found, err
 }
 
-func lookUp(id string) (RootInfo, bool, error) {
+func lookUp(id string, policy bool) (RootInfo, bool, error) {
 	var found bool
 	var ri RootInfo
 	err := withWinRT(func() error {
@@ -277,14 +297,14 @@ func lookUp(id string) (RootInfo, bool, error) {
 		if info != nil {
 			defer info.Release()
 			found = true
+			if !policy {
+				return nil
+			}
 			m, err := info.GetHydrationPolicyModifier()
 			if err != nil {
 				return fmt.Errorf("cloudfiles: policy of %s: %w", id, err)
 			}
 			ri.AutoDehydrate = m&provider.StorageProviderHydrationPolicyModifierAutoDehydrationAllowed != 0
-			if v, err := info.GetVersion(); err == nil {
-				ri.Version = v
-			}
 		}
 		return nil
 	})

@@ -54,7 +54,7 @@ func run(cmd string, args []string) error {
 			if err != nil {
 				return err
 			}
-			printJSON(map[string]any{"id": *id, "registered": ok, "auto_dehydrate": info.AutoDehydrate, "version": info.Version})
+			printJSON(map[string]any{"id": *id, "registered": ok, "auto_dehydrate": info.AutoDehydrate})
 			return nil
 		case cmd == "register" && *low:
 			return cloudfiles.RegisterLowLevel(r)

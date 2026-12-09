@@ -293,6 +293,25 @@ Check "another process frees up space, limited to 10 s (auto-dehydration: $AutoD
   $after = try { $e = SelfDehydrate $p; "then the provider frees it in $($e.ms) ms, re-read ok=$((Hash $p) -eq $srcHash['many\f001.txt'])" } catch { "then the provider: $($_.Exception.Message)" }
   "$r; $after"
 }
+# Run 6: Explorer's "Free up space" only marks the file unpinned, in both
+# modes, and the provider (watching) freed it. Does Windows free it with
+# nobody watching? (This session's provider does not watch.)
+Check "Explorer's `"Free up space`" with no provider watching (auto-dehydration: $AutoDehydrate)" -Info {
+  $p = Join-Path $root 'many\f005.txt'
+  [void](Hash $p)
+  $v = try { ShellVerb $p 'Free up space' } catch { "verb: $($_.Exception.Message)" }
+  $i = $v.IndexOf('"invoked"'); if ($i -ge 0) { $v = $v.Substring($i) }
+  $freed = WaitUntil { (State $p).on_disk -eq 0 } 20
+  $s = State $p
+  $after = try { $e = SelfDehydrate $p; "the provider then frees it in $($e.ms) ms" } catch { "the provider then: $($_.Exception.Message)" }
+  "$v; freed by Windows within 20 s=$freed; on_disk=$($s.on_disk) unpinned=$($s.unpinned); $after"
+}
+Check "another process frees up space on a file changed here (auto-dehydration: $AutoDehydrate)" -Info {
+  $p = Join-Path $root 'many\f006.txt'
+  Set-Content -LiteralPath $p -Value 'changed here' -NoNewline
+  $s0 = State $p
+  "in_sync before=$($s0.in_sync); $(WithinDehydrate $p '15s')"
+}
 Check 'attrib +P / +U set the pin attributes Explorer uses' -Info {
   $p = Join-Path $root 'docs\a.txt'
   attrib +P $p; $a = State $p
@@ -465,15 +484,22 @@ Check 'reading with the provider stopped fails, not hangs' -Info {
 # A root an older filex registered without auto-dehydration is registered
 # again with it (Registration reads the policy back); what is on the disk
 # must survive the update.
+# Run 6: registering again marked the root never listed, and the release
+# below then left every placeholder. Register keeps the root's state now.
 if ($Register -eq 'winrt' -and -not $AutoDehydrate) {
-  Check 'registering again with auto-dehydration updates the root and keeps its files' -Info {
+  Check 'registering again with auto-dehydration updates the root and keeps its files' {
     $p = Join-Path $root 'random-10m.bin'
     $before = State $p
+    $r0 = State $root
     Cf register -id $id -root $root -autodehydrate
     $r = Cf registered -id $id | Out-String | ConvertFrom-Json
     $after = State $p
     $rs = State $root
-    "auto_dehydrate=$($r.auto_dehydrate); random-10m.bin on_disk $($before.on_disk) -> $($after.on_disk), placeholder=$($after.placeholder); root partial=$($rs.partial)"
+    $d = "auto_dehydrate=$($r.auto_dehydrate); random-10m.bin on_disk $($before.on_disk) -> $($after.on_disk), placeholder=$($after.placeholder); root partial $($r0.partial) -> $($rs.partial)"
+    Assert $r.auto_dehydrate "policy not changed: $d"
+    Assert ($after.placeholder -and $after.on_disk -eq $before.on_disk) "file changed: $d"
+    Assert ($rs.partial -eq $r0.partial) "root state changed: $d"
+    $d
   }
 }
 
@@ -481,12 +507,16 @@ if ($Register -eq 'winrt' -and -not $AutoDehydrate) {
 # What `filex sync on-demand unregister` and the uninstaller do before the
 # registration goes (cloudfiles.Release), with no provider connected.
 Check 'release: what was downloaded stays as ordinary files, the rest goes' {
+  $rootState = State $root
   $dry = Cf release -root $root -n | Out-String | ConvertFrom-Json
   $r = Cf release -root $root | Out-String | ConvertFrom-Json
+  $c = ($r.counts.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+  $d = ($dry.counts.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+  $script:releaseSaid = "root partial=$($rootState.partial); dry run: $d; done: $c"
   foreach ($n in 'hello.txt', 'random-10m.bin', 'docs\nested\deep.txt') {
     $p = Join-Path $root $n
     Assert (Test-Path -LiteralPath $p) "$n (downloaded) is gone"
-    Assert (-not (State $p).placeholder) "$n is still a placeholder"
+    Assert (-not (State $p).placeholder) "$n is still a placeholder ($script:releaseSaid)"
     Assert ((Hash $p) -eq $srcHash[$n]) "$n bytes differ"
   }
   Assert (Test-Path -LiteralPath (Join-Path $root 'edit-me.txt')) 'edit-me.txt (changed here) is gone'
@@ -495,10 +525,8 @@ Check 'release: what was downloaded stays as ordinary files, the rest goes' {
   $left = @(Get-ChildItem -LiteralPath $root -Recurse -Force | ForEach-Object FullName)
   $ph = @()
   if ($left.Count) { $ph = @((Cf state @left | Out-String | ConvertFrom-Json) | Where-Object { $_.placeholder }) }
-  Assert ($ph.Count -eq 0) "still placeholders: $(($ph | ForEach-Object path) -join ', ')"
-  $c = ($r.counts.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
-  $d = ($dry.counts.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
-  "dry run: $d; done: $c; $($left.Count) items left"
+  Assert ($ph.Count -eq 0) "still placeholders: $(($ph | ForEach-Object path) -join ', ') ($script:releaseSaid)"
+  "$script:releaseSaid; $($left.Count) items left"
 }
 if ($Register -eq 'winrt') {
   Check 'unregister' { Cf unregister -id $id; $r = Cf registered -id $id | Out-String | ConvertFrom-Json; Assert (-not $r.registered) 'still registered'; 'ok' }

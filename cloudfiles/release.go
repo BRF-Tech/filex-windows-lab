@@ -26,9 +26,13 @@ func Release(root string, dryRun bool, say func(what, path string)) error {
 		say = func(string, string) {}
 	}
 	// A root Windows never listed holds nothing of the server's, and
-	// reading it with no provider connected would only fail.
+	// reading it with no provider connected fails. One registered again
+	// over its old self says the same and still holds files (lab run 6):
+	// what can be read is released.
 	if st, err := GetState(root); err == nil && st.Partial {
-		return nil
+		if _, err := os.ReadDir(root); err != nil {
+			return nil
+		}
 	}
 	_, err := release(root, dryRun, say)
 	return err
