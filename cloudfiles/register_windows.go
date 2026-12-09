@@ -181,7 +181,11 @@ func Register(r SyncRoot) error {
 			{"Version", func() error { return info.SetVersion(r.Version) }},
 			{"HydrationPolicy", func() error { return info.SetHydrationPolicy(provider.StorageProviderHydrationPolicyFull) }},
 			{"HydrationPolicyModifier", func() error {
-				return info.SetHydrationPolicyModifier(provider.StorageProviderHydrationPolicyModifierNone)
+				m := provider.StorageProviderHydrationPolicyModifierNone
+				if r.AutoDehydrate {
+					m = provider.StorageProviderHydrationPolicyModifierAutoDehydrationAllowed
+				}
+				return info.SetHydrationPolicyModifier(m)
 			}},
 			{"PopulationPolicy", func() error { return info.SetPopulationPolicy(provider.StorageProviderPopulationPolicyFull) }},
 			{"InSyncPolicy", func() error {
@@ -285,6 +289,9 @@ func RegisterLowLevel(r SyncRoot) error {
 		HydrationPrimary:  cfHydrationPolicyFull,
 		PopulationPrimary: cfPopulationPolicyFull,
 		InSync:            cfInSyncPolicyPreserveForEngine,
+	}
+	if r.AutoDehydrate {
+		pol.HydrationModifier = cfHydrationModifierAutoDehydrationAllowed
 	}
 	pol.StructSize = uint32(unsafe.Sizeof(pol))
 	r1, _, _ := procCfRegisterSyncRoot.Call(uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&reg)), uintptr(unsafe.Pointer(&pol)), cfRegisterFlagUpdate)

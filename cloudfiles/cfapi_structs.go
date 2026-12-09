@@ -112,6 +112,7 @@ const (
 // the CfRegisterSyncRoot path the spike compares with WinRT's.
 const (
 	cfHydrationPolicyFull                         = 2
+	cfHydrationModifierAutoDehydrationAllowed     = 0x4
 	cfPopulationPolicyFull                        = 2
 	cfInSyncPolicyPreserveForEngine               = 0x80000000
 	cfRegisterFlagUpdate                          = 0x1

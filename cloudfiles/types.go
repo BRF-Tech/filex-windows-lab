@@ -174,6 +174,11 @@ type SyncRoot struct {
 	// RecycleBinURI, when set, is what Explorer's "view online" / recycle bin
 	// link opens (the server's trash).
 	RecycleBinURI string
+	// AutoDehydrate lets Windows free the space of in-sync, unpinned files
+	// without the provider (HydrationPolicyModifier AutoDehydrationAllowed,
+	// 1903 and later): Storage Sense, and CfDehydratePlaceholder called by
+	// another process, which waited for ever without it (lab runs 3 and 4).
+	AutoDehydrate bool
 }
 
 // RootID builds a sync root id. The platform requires the three parts

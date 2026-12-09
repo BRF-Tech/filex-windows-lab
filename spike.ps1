@@ -11,6 +11,11 @@ param(
   [string]$Base = (Join-Path $env:GITHUB_WORKSPACE 'cfspike'),
   [string]$Out = (Join-Path $env:GITHUB_WORKSPACE 'out')
 )
+# The batch jobs register the root with auto-dehydration allowed, the
+# others without: one run compares the two.
+$AutoDehydrate = $Populate -eq 'batch'
+$regExtra = @()
+if ($AutoDehydrate) { $regExtra = @('-autodehydrate') }
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 
@@ -77,6 +82,16 @@ function Cf {
   $so.Result
 }
 function Prop($Obj, [string]$Name) { $q = $Obj.PSObject.Properties[$Name]; if ($q) { $q.Value } }
+# CfDehydratePlaceholder from the provider's own process (serve
+# -selfdehydrate), the way the engine frees a file.
+function SelfDehydrate([string]$Path) {
+  $before = @(Events 'self_dehydrate').Count
+  Set-Content -LiteralPath $selfDehydrate -Value $Path -NoNewline
+  if (-not (WaitUntil { @(Events 'self_dehydrate').Count -gt $before } 60)) { throw "no self_dehydrate result for $Path within 60 s" }
+  $e = @(Events 'self_dehydrate')[-1]
+  if ($e.err -ne '<nil>') { throw "self dehydrate of $Path failed: $($e.err)" }
+  $e
+}
 function State([string]$Path) { (Cf state $Path | Out-String | ConvertFrom-Json)[0] }
 function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 function Events([string]$Name) {
@@ -130,7 +145,7 @@ Check 'root volume is NTFS' { $fs = (Get-Volume -FilePath $root).FileSystemType;
 
 # ---- register ---------------------------------------------------------------
 if ($Register -eq 'winrt') {
-  Check 'register (WinRT StorageProviderSyncRootManager)' { Cf register -id $id -root $root -name 'cfspike'; 'ok' }
+  Check 'register (WinRT StorageProviderSyncRootManager)' { Cf register -id $id -root $root -name 'cfspike' @regExtra; "ok auto-dehydration=$AutoDehydrate" }
   Check 'registered (GetSyncRootInformationForId)' { $r = Cf registered -id $id | Out-String | ConvertFrom-Json; Assert $r.registered 'not registered'; 'yes' }
   Check 'SyncRootManager registry key' { $k = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$id"; Assert (Test-Path $k) "$k missing"; (Get-ItemProperty $k | Select-Object DisplayNameResource, IconResource, Flags | ConvertTo-Json -Compress) }
   Check 'navigation pane entry (HKCU Desktop\NameSpace)' -Info {
@@ -139,7 +154,7 @@ if ($Register -eq 'winrt') {
     ($hit | ForEach-Object { $_.PSChildName }) -join ','
   }
 } else {
-  Check 'register (CfRegisterSyncRoot)' { Cf register -low -id $id -root $root -name 'cfspike'; 'ok' }
+  Check 'register (CfRegisterSyncRoot)' { Cf register -low -id $id -root $root -name 'cfspike' @regExtra; "ok auto-dehydration=$AutoDehydrate" }
 }
 Check 'root is a sync root' { $s = State $root; Assert $s.sync_root "state $($s | ConvertTo-Json -Compress)"; 'yes' }
 
@@ -218,23 +233,27 @@ Check '200 entries in one folder, every one readable by state (no error 363)' {
 }
 
 # ---- free up space / keep ----------------------------------------------------
-Check 'free up space (CfDehydratePlaceholder) and read again' {
+# "Free up space" in Explorer marks the file unpinned and the provider frees
+# it (CfDehydratePlaceholder from its own process): runs 3 and 4 showed that
+# call from another process waiting for ever unless the root allows
+# auto-dehydration, measured below (the batch jobs register with it).
+Check 'free up space from the provider''s own process, then read again' {
   $p = Join-Path $root 'hello.txt'
-  Cf dehydrate $p
-  $s = State $p; Assert ($s.on_disk -eq 0) "on_disk $($s.on_disk) after dehydrate"
+  $e = SelfDehydrate $p
+  $s = State $p; Assert ($s.on_disk -eq 0) "on_disk $($s.on_disk) after"
   Assert ((Hash $p) -eq $srcHash['hello.txt']) 'hash differs after re-read'
-  'ok'
+  "$($e.ms) ms"
 }
-Check 'always keep (CfHydratePlaceholder from the provider process)' {
+Check 'CfHydratePlaceholder from another process' {
   $p = Join-Path $root 'random-10m.bin'
-  Cf dehydrate $p
+  [void](SelfDehydrate $p)
   Cf hydrate $p
   $s = State $p; Assert ($s.on_disk -eq (Get-Item -LiteralPath $p).Length) "on_disk $($s.on_disk)"
   'ok'
 }
 Check 'hydrate from the provider''s own process (what "Always keep" will do)' {
   $p = Join-Path $root 'docs\nested\deep.txt'
-  Cf dehydrate $p
+  [void](SelfDehydrate $p)
   Set-Content -LiteralPath $selfHydrate -Value $p -NoNewline
   Assert (WaitUntil { @(Events 'self_hydrate').Count -gt 0 } 90) 'no self_hydrate result within 90 s'
   $e = @(Events 'self_hydrate')[-1]
@@ -242,16 +261,13 @@ Check 'hydrate from the provider''s own process (what "Always keep" will do)' {
   $s = State $p; Assert ($s.on_disk -gt 0) "on_disk $($s.on_disk)"
   "$($e.ms) ms"
 }
-Check 'free up space from the provider''s own process (what the engine does after "Free up space")' {
-  $p = Join-Path $root 'docs\a.txt'
+Check "CfDehydratePlaceholder from another process (auto-dehydration allowed: $AutoDehydrate)" -Info {
+  $p = Join-Path $root 'many\f001.txt'
   [void](Hash $p)
-  $s = State $p; Assert ($s.on_disk -gt 0) "not downloaded first: on_disk $($s.on_disk)"
-  Set-Content -LiteralPath $selfDehydrate -Value $p -NoNewline
-  Assert (WaitUntil { @(Events 'self_dehydrate').Count -gt 0 } 90) 'no self_dehydrate result within 90 s'
-  $e = @(Events 'self_dehydrate')[-1]
-  Assert ($e.err -eq '<nil>') "self dehydrate failed: $($e.err)"
-  $s = State $p; Assert ($s.on_disk -eq 0) "on_disk $($s.on_disk) after"
-  "$($e.ms) ms"
+  $CfSeconds = 30
+  $t = [System.Diagnostics.Stopwatch]::StartNew()
+  $r = try { Cf dehydrate $p; 'done' } catch { "$($_.Exception.Message)" }
+  "$r after $($t.ElapsedMilliseconds) ms; on_disk after=$((State $p).on_disk)"
 }
 Check 'attrib +P / +U set the pin attributes Explorer uses' -Info {
   $p = Join-Path $root 'docs\a.txt'

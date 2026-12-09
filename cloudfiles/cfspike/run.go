@@ -42,10 +42,11 @@ func run(cmd string, args []string) error {
 		name := fs.String("name", "cfspike", "display name")
 		icon := fs.String("icon", `%SystemRoot%\system32\imageres.dll,-1043`, "icon resource")
 		low := fs.Bool("low", false, "CfRegisterSyncRoot only (no Explorer entry)")
+		autoDehydrate := fs.Bool("autodehydrate", false, "let Windows free in-sync files without the provider (AutoDehydrationAllowed)")
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
-		r := cloudfiles.SyncRoot{ID: *id, Path: *root, DisplayName: *name, Icon: os.ExpandEnv(expandWin(*icon)), Version: "1"}
+		r := cloudfiles.SyncRoot{ID: *id, Path: *root, DisplayName: *name, Icon: os.ExpandEnv(expandWin(*icon)), Version: "1", AutoDehydrate: *autoDehydrate}
 		switch {
 		case cmd == "registered":
 			ok, err := cloudfiles.Registered(*id)
