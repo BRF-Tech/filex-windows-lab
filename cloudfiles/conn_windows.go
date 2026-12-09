@@ -24,8 +24,8 @@ import (
 // request keys the callback carried.
 
 var (
-	cbOnce  sync.Once
-	cbTable []cfCallbackRegistration
+	cbOnce   sync.Once
+	cbTables [2][]cfCallbackRegistration // [0] without NOTIFY_DEHYDRATE, [1] with
 
 	conns      sync.Map // uintptr connection id -> *Conn
 	nextConnID atomic.Uintptr
@@ -44,11 +44,12 @@ var handled = []int32{
 	cfCallbackTypeNotifyRenameCompletion,
 }
 
-// callbackTable builds the CF_CALLBACK_REGISTRATION table once per process:
-// syscall.NewCallback slots are a limited, never-freed resource, so the
-// functions are shared by every connection and find theirs through the
-// callback context.
-func callbackTable() *cfCallbackRegistration {
+// callbackTable builds the CF_CALLBACK_REGISTRATION tables once per
+// process: syscall.NewCallback slots are a limited, never-freed resource, so
+// the functions are shared by every connection and find theirs through the
+// callback context. dehydrate says whether the table asks for
+// NOTIFY_DEHYDRATE (ConnectOptions.DehydrateNotify).
+func callbackTable(dehydrate bool) *cfCallbackRegistration {
 	cbOnce.Do(func() {
 		for _, t := range handled {
 			t := t
@@ -56,11 +57,20 @@ func callbackTable() *cfCallbackRegistration {
 				onCallback(t, info, params)
 				return 0
 			})
-			cbTable = append(cbTable, cfCallbackRegistration{Type: t, Callback: cb})
+			reg := cfCallbackRegistration{Type: t, Callback: cb}
+			cbTables[1] = append(cbTables[1], reg)
+			if t != cfCallbackTypeNotifyDehydrate {
+				cbTables[0] = append(cbTables[0], reg)
+			}
 		}
-		cbTable = append(cbTable, cfCallbackRegistration{Type: cfCallbackTypeNone})
+		end := cfCallbackRegistration{Type: cfCallbackTypeNone}
+		cbTables[0] = append(cbTables[0], end)
+		cbTables[1] = append(cbTables[1], end)
 	})
-	return &cbTable[0]
+	if dehydrate {
+		return &cbTables[1][0]
+	}
+	return &cbTables[0][0]
 }
 
 // Conn is a connection to a registered sync root: while it is open, Windows
@@ -116,7 +126,7 @@ func Connect(root string, p Provider, opt ConnectOptions) (*Conn, error) {
 
 	var key int64
 	flags := uintptr(cfConnectFlagRequireProcessInfo | cfConnectFlagRequireFullFilePath | cfConnectFlagBlockSelfImplicitHydration)
-	r, _, _ := procCfConnectSyncRoot.Call(uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(callbackTable())), c.id, flags, uintptr(unsafe.Pointer(&key)))
+	r, _, _ := procCfConnectSyncRoot.Call(uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(callbackTable(c.opt.DehydrateNotify))), c.id, flags, uintptr(unsafe.Pointer(&key)))
 	if err := hresult(r); err != nil {
 		conns.Delete(c.id)
 		stop()

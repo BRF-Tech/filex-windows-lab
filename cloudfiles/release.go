@@ -88,9 +88,19 @@ func release(dir string, dryRun bool, say func(what, path string)) (int, error) 
 
 // releaseDir handles one server folder and reports whether it went.
 func releaseDir(path string, st State, dryRun bool, say func(what, path string)) (bool, error) {
-	if dryRun && st.Partial {
-		say("delete-folder", path)
-		return true, nil
+	if st.Partial {
+		if dryRun {
+			say("delete-folder", path)
+			return true, nil
+		}
+		// Windows never listed it, so nothing of the server's is here, and
+		// reverting it would need the provider (CfRevertPlaceholder: "the
+		// cloud file provider is not running", lab run 3). It goes as it
+		// is; one that holds something refuses and is reverted below.
+		if err := os.Remove(path); err == nil {
+			say("delete-folder", path)
+			return true, nil
+		}
 	}
 	if !dryRun {
 		// An ordinary folder first, so reading it never asks a provider for

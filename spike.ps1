@@ -212,7 +212,7 @@ Check '200 entries in one folder, every one readable by state (no error 363)' {
   $files = @(Get-ChildItem -LiteralPath (Join-Path $root 'many'))
   Assert ($files.Count -eq 200) "$($files.Count) entries"
   $bad = @($files | Where-Object { $s = State $_.FullName; -not $s.placeholder -or ($s.PSObject.Properties.Name -contains 'error') })
-  Assert ($bad.Count -eq 0) "$($bad.Count) bad: $($bad[0].Name)"
+  if ($bad.Count) { throw "$($bad.Count) bad: $($bad[0].Name)" }
   foreach ($n in 'f001.txt', 'f100.txt', 'f200.txt') { Assert ((Hash (Join-Path $root "many\$n")) -eq $srcHash["many\$n"]) "$n differs" }
   'ok'
 }
@@ -343,6 +343,22 @@ Check 'a cancelled read reaches the provider (CANCEL_FETCH_DATA)' -Info {
     $seen = WaitUntil { @(Events 'cancel_fetch_data').Count -gt 0 } 90
     "cancel seen=$seen; failed fetches=$(@(Events 'fetch_data_failed').Count)"
   } finally { [void](StopServe $s2) }
+}
+Check 'another process frees up space while the provider asks to be told (NOTIFY_DEHYDRATE)' -Info {
+  # Run 3: with the callback registered, a CfDehydratePlaceholder from
+  # another process waited for ever after the provider's answer, on both
+  # systems. The product connects without it; this records whether that
+  # still holds.
+  $s3 = StartServe @('-dehydrate-notify')
+  try {
+    $p = Join-Path $root 'many\f100.txt'
+    [void](Hash $p)
+    $CfSeconds = 30
+    $t = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = try { Cf dehydrate $p; 'done' } catch { "$($_.Exception.Message)" }
+    $acks = @(Events 'ack_dehydrate' | Where-Object { $_.path -like '*f100.txt' }).Count
+    "$r after $($t.ElapsedMilliseconds) ms; answers sent=$acks; on_disk after=$((State $p).on_disk)"
+  } finally { [void](StopServe $s3) }
 }
 Check 'reading with the provider stopped fails, not hangs' -Info {
   $t = [System.Diagnostics.Stopwatch]::StartNew()

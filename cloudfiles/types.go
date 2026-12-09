@@ -119,6 +119,7 @@ type Provider interface {
 	// absolute path and req.Path the new one.
 	Renamed(req *Request, source string, dir bool)
 	// Dehydrate is asked before Windows frees a file's space; nil allows it.
+	// Only with ConnectOptions.DehydrateNotify.
 	Dehydrate(ctx context.Context, req *Request) error
 }
 
@@ -238,6 +239,13 @@ type ConnectOptions struct {
 	// Log, when set, is told about every callback and every failed
 	// platform call (event name, then key/value pairs).
 	Log func(event string, kv ...any)
+	// DehydrateNotify asks Windows to tell the provider before it frees a
+	// file's space (NOTIFY_DEHYDRATE, answered by Provider.Dehydrate).
+	// ⚠ Off unless a provider has to refuse: with it on, a
+	// CfDehydratePlaceholder from another process waited for ever after
+	// the answer was sent (lab run 3, x64 and arm64). The provider's own
+	// dehydrations, which "Free up space" goes through, are never announced.
+	DehydrateNotify bool
 }
 
 // UpdateOptions say what UpdatePlaceholder does besides new metadata.

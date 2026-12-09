@@ -75,6 +75,7 @@ func run(cmd string, args []string) error {
 		limit := fs.Duration("for", 10*time.Minute, "longest run")
 		selfHydrate := fs.String("selfhydrate", "", "file that, when it appears, names a path this process hydrates itself (CfHydratePlaceholder from the provider's own process)")
 		selfDehydrate := fs.String("selfdehydrate", "", "file that, when it appears, names a path this process frees itself (CfDehydratePlaceholder from the provider's own process, as the engine does)")
+		dehydrateNotify := fs.Bool("dehydrate-notify", false, "register NOTIFY_DEHYDRATE (the provider is asked before Windows frees a file's space)")
 		selfList := fs.String("selflist", "", "file that, when it appears, names a folder this process lists itself (does a listing from the provider's own process make Windows ask it for the folder?)")
 		if err := fs.Parse(args); err != nil {
 			return err
@@ -89,7 +90,7 @@ func run(cmd string, args []string) error {
 		}
 		defer lg.close()
 		p := &mirror{root: *root, src: *src, delay: *delay, log: lg.event}
-		conn, err := cloudfiles.Connect(*root, p, cloudfiles.ConnectOptions{Populate: mode, Log: lg.event})
+		conn, err := cloudfiles.Connect(*root, p, cloudfiles.ConnectOptions{Populate: mode, Log: lg.event, DehydrateNotify: *dehydrateNotify})
 		if err != nil {
 			return err
 		}
