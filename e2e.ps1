@@ -162,8 +162,10 @@ Check 'runner' -Info { $os = Get-CimInstance Win32_OperatingSystem; $v = try { "
 $stressRoot = Join-Path $Base 'stress'
 New-Item -ItemType Directory -Force -Path $stressRoot | Out-Null
 function CfExit([object[]]$ArgList) {
+  $script:cfLastErr = ''
   try { [void](Run $Cfspike $ArgList 60); return 0 } catch {
-    if ("$($_.Exception.Message)" -match ' exited (-?\d+)') { return [int64]$Matches[1] }
+    $script:cfLastErr = "$($_.Exception.Message)"
+    if ($script:cfLastErr -match ' exited (-?\d+)') { return [int64]$Matches[1] }
     throw
   }
 }
@@ -189,20 +191,23 @@ Set-ItemProperty -Path $wer -Name DumpFolder -Value $dumps -Type ExpandString
 Set-ItemProperty -Path $wer -Name DumpType -Value 1 -Type DWord
 Set-ItemProperty -Path $wer -Name DumpCount -Value 5 -Type DWord
 $stressStart = Get-Date
-Check 'register + unregister, 40 times, each in a process of its own: the registration goes' {
+Check 'register + unregister, 60 times, each in a process of its own: the registration goes' {
   $codes = @{}
   $left = 0
-  for ($i = 0; $i -lt 40; $i++) {
-    foreach ($cmd in @(@('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'), @('unregister', '-id', "cfspike!$sid!stress"))) {
+  for ($i = 0; $i -lt 60; $i++) {
+    foreach ($cmd in @(@('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'), @('unregister', '-id', "cfspike!$sid!stress", '-linger', '500ms'))) {
       $c = CfExit $cmd
-      if ($c -ne 0) { $codes["$($cmd[0]) $('0x{0:X8}' -f ([int64]$c -band 0xFFFFFFFF))"] += 1 }
+      if ($c -ne 0) {
+        $where = if ($script:cfLastErr -match 'unregister: lingered') { 'at exit, 500 ms after the call' } elseif ($script:cfLastErr -match 'unregister: returned') { 'within 500 ms after the call returned' } elseif ($script:cfLastErr -match 'unregister: calling') { 'inside the call' } else { '' }
+        $codes["$($cmd[0]) $('0x{0:X8}' -f ([int64]$c -band 0xFFFFFFFF)) $where".Trim()] += 1
+      }
     }
     if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { $left++ }
   }
   $said = ($codes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', '
   $script:unregCodes = $said
-  Assert ($left -eq 0) "still registered after $left of 40 unregisters; exits: $said"
-  "$(if ($said) { "non-zero exits: $said" } else { 'every exit 0' }); registration gone after all 40"
+  Assert ($left -eq 0) "still registered after $left of 60 unregisters; exits: $said"
+  "$(if ($said) { "non-zero exits: $said" } else { 'every exit 0' }); registration gone after all 60"
 }
 Check 'where a crashed cfspike stopped (Application log, minidumps)' -Info {
   $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $stressStart } -ErrorAction SilentlyContinue |

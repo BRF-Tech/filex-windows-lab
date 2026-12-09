@@ -44,6 +44,7 @@ func run(cmd string, args []string) error {
 		icon := fs.String("icon", `%SystemRoot%\system32\imageres.dll,-1043`, "icon resource")
 		low := fs.Bool("low", false, "CfRegisterSyncRoot only (no Explorer entry)")
 		autoDehydrate := fs.Bool("autodehydrate", false, "let Windows free in-sync files without the provider (AutoDehydrationAllowed)")
+		linger := fs.Duration("linger", 0, "unregister: wait this long after the call before exiting")
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
@@ -63,7 +64,18 @@ func run(cmd string, args []string) error {
 		case *low:
 			return cloudfiles.UnregisterLowLevel(*root)
 		default:
-			return cloudfiles.Unregister(*id)
+			// The two lines say how far the process got: on arm64 it
+			// sometimes ends with 0xC0000409 after the registration is gone
+			// (#432), and stderr shows whether that was inside the call or
+			// after it returned.
+			fmt.Fprintln(os.Stderr, "unregister: calling")
+			err := cloudfiles.Unregister(*id)
+			fmt.Fprintf(os.Stderr, "unregister: returned %v\n", err)
+			if *linger > 0 {
+				time.Sleep(*linger)
+				fmt.Fprintln(os.Stderr, "unregister: lingered")
+			}
+			return err
 		}
 
 	case "winrt-stress":
