@@ -283,11 +283,16 @@ Check 'another program''s CfDehydratePlaceholder finishes' {
   Assert ($s.on_disk -eq 0) "on_disk=$($s.on_disk)"
   "done in $ms ms (cfspike start included); unpinned after=$($s.unpinned)"
 }
-Check '"Always keep on this device" downloads the file' -Info {
+Check 'Explorer''s "Always keep on this device" downloads the file and keeps it' {
   $p = Join-Path $f 'docs\a.txt'
-  attrib +P $p
-  $ok = WaitUntil { (State $p).on_disk -gt 0 } 60
-  "kept=$ok"
+  Assert ((State $p).on_disk -eq 0) 'already on disk'
+  $t = [System.Diagnostics.Stopwatch]::StartNew()
+  $v = ShellVerb $p 'Always keep on this device'
+  Assert ($v -match '"invoked":true') "verb not there: $v"
+  Assert (WaitUntil { (State $p).on_disk -gt 0 } 60) "not downloaded: $((State $p) | ConvertTo-Json -Compress)"
+  $s = State $p
+  Assert $s.pinned "not pinned: $($s | ConvertTo-Json -Compress)"
+  "downloaded and pinned in $($t.ElapsedMilliseconds) ms (verb.ps1 waits 5 s)"
 }
 StopRun $run
 

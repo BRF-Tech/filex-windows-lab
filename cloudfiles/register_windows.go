@@ -200,6 +200,9 @@ func register(r SyncRoot) error {
 			return err
 		}
 		defer folder.Release()
+		if r.Icon == "" {
+			r.Icon = defaultIcon()
+		}
 		rootIdentity := r.Identity
 		if len(rootIdentity) == 0 {
 			rootIdentity = []byte(r.ID)
@@ -237,9 +240,6 @@ func register(r SyncRoot) error {
 			{"Context", func() error { return info.SetContext(ctxBuf) }},
 		}
 		for _, s := range steps {
-			if s.what == "IconResource" && r.Icon == "" {
-				continue
-			}
 			if s.what == "Version" && r.Version == "" {
 				continue
 			}
@@ -252,6 +252,20 @@ func register(r SyncRoot) error {
 		}
 		return nil
 	})
+}
+
+// defaultIcon is the icon of a sync root registered without one. Windows
+// does not take a root without an icon: StorageProviderSyncRootManager.
+// Register faults (0xC0000005 inside the call, the whole process gone) when
+// IconResource was never set (lab run 48270171961, cfspike winrt-stress,
+// every round on x64). filex passes its own exe; this is for the case where
+// that path is unknown.
+func defaultIcon() string {
+	dir, err := windows.GetSystemDirectory()
+	if err != nil || dir == "" {
+		dir = `C:\Windows\System32`
+	}
+	return dir + `\imageres.dll,-1043`
 }
 
 // Unregister removes the registration with id. Placeholders that were

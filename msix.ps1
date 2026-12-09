@@ -151,7 +151,9 @@ foreach ($k in $pkgs) {
     $k.full = $p.PackageFullName
     $p.PackageFullName
   }
-  Check "package $key registers a folder from inside the package" {
+  # B is the control: without the extension, Windows may refuse the
+  # registration ("Element not found", arm64, lab run 48270171961).
+  Check "package $key registers a folder from inside the package" -Info:(-not $k.cf) {
     $alias = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\$($k.alias)"
     Assert (WaitUntil { Test-Path -LiteralPath $alias } 30) "no alias $alias"
     $local = Join-Path $Base "od-$key"
@@ -172,6 +174,7 @@ foreach ($k in $pkgs) {
   $key = $k.key
   Check "uninstalling package $key ($(if ($k.cf) { 'with' } else { 'without' }) windows.cloudFiles): what is left" -Info:(-not $k.cf) {
     Remove-AppxPackage -Package $k.full
+    if (-not $k.ContainsKey('id') -or -not $k['id']) { return 'removed; it had registered nothing' }
     $reg = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$($k.id)"
     $gone = WaitUntil { -not (Test-Path $reg) } 30
     $folder = Join-Path $Base "od-$key"

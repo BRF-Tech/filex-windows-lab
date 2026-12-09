@@ -72,15 +72,17 @@ func run(cmd string, args []string) error {
 		id := fs.String("id", "", "sync root id")
 		root := fs.String("root", "", "sync root folder")
 		n := fs.Int("n", 60, "rounds")
+		icon := fs.String("icon", "", "icon resource (none: what cloudfiles does without one)")
 		keep := fs.Bool("keep-mta", true, "hold the process's MTA, as filex does")
 		if err := fs.Parse(args); err != nil {
 			return err
 		}
 		cloudfiles.KeepMTA = *keep
-		r := cloudfiles.SyncRoot{ID: *id, Path: *root, DisplayName: "cfspike stress", Version: "1"}
+		r := cloudfiles.SyncRoot{ID: *id, Path: *root, DisplayName: "cfspike stress", Version: "1", Icon: *icon}
 		failed, first := 0, ""
 		start := time.Now()
 		for i := 0; i < *n; i++ {
+			fmt.Fprintf(os.Stderr, "round %d\n", i+1)
 			_, _, err := cloudfiles.Registration(*id)
 			if err == nil {
 				err = cloudfiles.Register(r)
