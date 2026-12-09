@@ -209,6 +209,28 @@ Check 'register + unregister, 60 times, each in a process of its own: the regist
   Assert ($left -eq 0) "still registered after $left of 60 unregisters; exits: $said"
   "$(if ($said) { "non-zero exits: $said" } else { 'every exit 0' }); registration gone after all 60"
 }
+# The same unregister under cdb, until one crashes: the debugger stops at
+# the fail-fast and prints every thread's stack (symbols from Microsoft's
+# symbol server, cached for the job).
+Check 'an unregister that crashes, under cdb: every thread''s stack' -Info {
+  $cdb = @('C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe', 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe') |
+    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  if (-not $cdb) { return 'no cdb on this runner' }
+  $sym = "srv*$(Join-Path $Base 'symcache')*https://msdl.microsoft.com/download/symbols"
+  $txt = Join-Path $Out 'crash-unregister-cdb.txt'
+  for ($i = 1; $i -le 60; $i++) {
+    [void](CfExit @('register', '-id', "cfspike!$sid!stress", '-root', $stressRoot, '-name', 'cfspike stress'))
+    $log = & $cdb -g -G -y $sym -c '.lastevent; .exr -1; ~*k 60; lm; q' $Cfspike unregister -id "cfspike!$sid!stress" 2>&1 | Out-String
+    if ($log -match 'c0000409|Security check failure|stack buffer overrun|Unknown exception') {
+      $log | Set-Content -LiteralPath $txt
+      $top = @($log -split "`r?`n" | Where-Object { $_ -match '^\s*[0-9a-f]{2} [0-9a-f`]+ [0-9a-f`]+ ' } | Select-Object -First 12 | ForEach-Object { ($_ -split '\s+', 4)[3] })
+      $ev = @($log -split "`r?`n" | Where-Object { $_ -match 'Last event|ExceptionCode|Subcode|FAST_FAIL' } | Select-Object -First 4)
+      return "crashed on try $i; $($ev -join ' / '); top frames: $($top -join ' <- ')"
+    }
+    if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\cfspike!$sid!stress") { [void](CfExit @('unregister', '-id', "cfspike!$sid!stress")) }
+  }
+  'no crash in 60 tries under cdb'
+}
 Check 'where a crashed cfspike stopped (Application log, minidumps)' -Info {
   $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $stressStart } -ErrorAction SilentlyContinue |
     Where-Object { $_.Message -like '*cfspike.exe*' })
@@ -457,9 +479,20 @@ if ($Auto -eq '0') {
 }
 
 # ---- removal: Release, then unregister -----------------------------------------------
-Check 'sync remove: downloaded files stay as ordinary files, the rest goes, the registration goes' {
+# With auto-dehydration off the removal is first taken as far as an arm64
+# crash inside Unregister leaves it (#432): released and unregistered, the
+# pair still in the store. sync remove must then finish it.
+$removeName = if ($Auto -eq '0') { 'sync remove finishes a removal that stopped after the registration went' } else { 'sync remove: downloaded files stay as ordinary files, the rest goes, the registration goes' }
+Check $removeName {
   $dry = Fx sync on-demand unregister --all --by cli --dry-run | Out-String
+  if ($Auto -eq '0') {
+    [void](Cf release -root $od)
+    [void](Cf unregister -id $script:rootId)
+    Assert (-not (RootReg $script:rootId).registered) 'the interrupted removal did not unregister'
+  }
   $o = Fx sync remove $script:pairId | Out-String
+  $left = @(Fx sync list --json | Out-String | ConvertFrom-Json | Where-Object { $_.id -eq $script:pairId })
+  Assert ($left.Count -eq 0) "$($script:pairId) is still a pair"
   foreach ($n in 'hello.txt', 'big.bin', 'team\t.txt', 'new-here.txt') {
     $p = Join-Path $f $n
     Assert (Test-Path -LiteralPath $p) "$n is gone"
