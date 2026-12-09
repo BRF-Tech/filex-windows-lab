@@ -14,9 +14,14 @@ var ErrUnsupported = errors.New("cloudfiles: Files On-Demand needs Windows 10 17
 
 // Wait limits of the calls this package makes (#432: no call of ours may
 // wait for ever, whether the provider is stopped, slow or never answers).
-// KeepMTA is false only in the lab (cfspike winrt-stress -keep-mta=false),
-// to show what the WinRT calls do without the apartment hold (holdMTA).
-var KeepMTA = true
+// KeepMTA and LookUpBeforeUnregister are false only in the lab (cfspike
+// winrt-stress -keep-mta=false, cfspike unregister without -lookup-first),
+// to show what the WinRT calls do without the apartment hold (holdMTA) and
+// an unregister without the look-up before it (Unregister).
+var (
+	KeepMTA                = true
+	LookUpBeforeUnregister = true
+)
 
 // Variables so tests and the lab's cfspike can shorten them.
 var (

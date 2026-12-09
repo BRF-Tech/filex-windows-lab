@@ -195,16 +195,16 @@ $stressStart = Get-Date
 # CSyncRootManagerStatics::Unregister -> Windows_FileExplorer_Common
 # CSyncRootManagerCache::RemoveStorageProviderInfo ->
 # SetSyncRootManagerRegistryUpdateEvent -> SetEvent fails with
-# ERROR_INVALID_HANDLE -> WIL fail-fast (FAST_FAIL_FATAL_APP_EXIT). Three
-# ways of calling it, 60 fresh processes each: does looking the root up
-# first (what filex's removal does) or letting the process settle change it?
+# ERROR_INVALID_HANDLE -> WIL fail-fast (FAST_FAIL_FATAL_APP_EXIT). The
+# bare call (before the fix) and cloudfiles.Unregister as filex makes it,
+# which looks the root up first, 60 fresh processes each (#432).
 $variants = [ordered]@{
-  'plain' = @()
-  'looked up first' = @('-lookup-first')
-  'looked up first, 1 s before the call' = @('-lookup-first', '-settle', '1s')
+  'the bare call, before the fix' = @()
+  'looked up first (filex)' = @('-lookup-first')
 }
 foreach ($v in $variants.Keys) {
-  Check "register + unregister ($v), 60 times, each in a process of its own: the registration goes" {
+  $bare = $v -like 'the bare call*'
+  Check "register + unregister ($v), 60 times, each in a process of its own" -Info:$bare {
     $codes = @{}
     $left = 0
     for ($i = 0; $i -lt 60; $i++) {
@@ -218,6 +218,7 @@ foreach ($v in $variants.Keys) {
     }
     $said = ($codes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join ', '
     Assert ($left -eq 0) "still registered after $left of 60 unregisters; exits: $said"
+    if (-not $bare) { Assert ($codes.Count -eq 0) "non-zero exits: $said" }
     "$(if ($said) { "non-zero exits: $said" } else { 'every exit 0' }); registration gone after all 60"
   }
 }

@@ -528,13 +528,14 @@ Check 'release: what was downloaded stays as ordinary files, the rest goes' {
   "$script:releaseSaid; $($left.Count) items left"
 }
 if ($Register -eq 'winrt') {
-  # The process's exit code is recorded, the registration being gone is
-  # what is required: on arm64 cfspike unregister sometimes ends with
-  # 0xC0000409 after the registration is gone (#432; e2e collects where).
+  # -lookup-first is what filex's cloudfiles.Unregister does: the bare call
+  # sometimes ends the process on arm64 with 0xC0000409 once the
+  # registration is gone (#432; the e2e measures both).
   Check 'unregister' {
-    $said = try { [void](Cf unregister -id $id); 'exit 0' } catch { "$($_.Exception.Message)".Trim() }
+    $said = try { [void](Cf unregister -lookup-first -id $id); 'exit 0' } catch { "$($_.Exception.Message)".Trim() }
     $r = Cf registered -id $id | Out-String | ConvertFrom-Json
     Assert (-not $r.registered) "still registered ($said)"
+    Assert ($said -eq 'exit 0') $said
     $said
   }
   Check 'registry key removed' { Assert (-not (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$id")) 'still there'; 'ok' }

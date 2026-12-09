@@ -270,9 +270,29 @@ func defaultIcon() string {
 
 // Unregister removes the registration with id. Placeholders that were
 // never hydrated stay behind as files that cannot be opened; the caller
-// deals with the folder (filex's uninstall leaves it to the user).
+// deals with the folder (filex's uninstall leaves it to the user). A
+// registration that is not there is not an error: a removal run again
+// after it stopped half-way finishes.
+//
+// It looks the root up first, and that is also what keeps the process
+// alive on arm64. In a process that has not used the sync root manager
+// yet, StorageProviderSyncRootManager.Unregister sometimes ends the whole
+// process once the registration is gone: Windows_FileExplorer_Common's
+// CSyncRootManagerCache::RemoveStorageProviderInfo ->
+// SetSyncRootManagerRegistryUpdateEvent -> SetEvent fails with
+// ERROR_INVALID_HANDLE and WIL fails fast, 0xC0000409
+// FAST_FAIL_FATAL_APP_EXIT (cdb, lab run 48277340032). Measured on arm64
+// runners: 23 of about 430 fresh-process unregisters ended so without the
+// look-up, 0 of 240 with it (runs 48272637178 to 48278979697); x64 never.
 func Unregister(id string) error {
-	return bounded(OpLimit, "unregister "+id, func() error { return unregister(id) })
+	return bounded(OpLimit, "unregister "+id, func() error {
+		if LookUpBeforeUnregister {
+			if found, err := registered(id); err == nil && !found {
+				return nil
+			}
+		}
+		return unregister(id)
+	})
 }
 
 func unregister(id string) error {
