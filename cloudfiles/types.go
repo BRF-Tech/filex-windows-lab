@@ -12,6 +12,24 @@ import (
 // without the filter).
 var ErrUnsupported = errors.New("cloudfiles: Files On-Demand needs Windows 10 1709 or later on amd64 or arm64")
 
+// Wait limits of the calls this package makes (#432: no call of ours may
+// wait for ever, whether the provider is stopped, slow or never answers).
+// Variables so tests and the lab's cfspike can shorten them.
+var (
+	// OpLimit bounds a call that reads or changes one placeholder (free its
+	// space, pin, revert, update, convert, in-sync state, create, state)
+	// and a registration.
+	OpLimit = 60 * time.Second
+	// HydrateStall bounds a hydration that makes no progress: a large file
+	// may take hours, but not minutes without a byte.
+	HydrateStall = 2 * time.Minute
+)
+
+// ErrTimedOut is wrapped by a call that did not finish within its limit.
+// A call that takes an OVERLAPPED was cancelled; nothing changed that the
+// caller relies on, and it may be tried again.
+var ErrTimedOut = errors.New("Windows did not finish the request in time")
+
 // MaxIdentity is the platform's limit on a placeholder's file identity, the
 // opaque bytes the provider stores with each placeholder and gets back in
 // every callback about it.
@@ -179,6 +197,12 @@ type SyncRoot struct {
 	// 1903 and later): Storage Sense, and CfDehydratePlaceholder called by
 	// another process, which waited for ever without it (lab runs 3 and 4).
 	AutoDehydrate bool
+}
+
+// RootInfo is what Registration reads back of a registered root.
+type RootInfo struct {
+	AutoDehydrate bool
+	Version       string
 }
 
 // RootID builds a sync root id. The platform requires the three parts

@@ -22,6 +22,26 @@ type mirror struct {
 	root, src string
 	delay     time.Duration
 	log       func(string, ...any)
+	// What it answers NOTIFY_DEHYDRATE (serve -dehydrate-notify): veto
+	// refuses; self lets it and then frees the file from this process too.
+	dehydrateVeto, dehydrateSelf bool
+}
+
+// Dehydrate answers Windows' question before another process frees a file.
+func (m *mirror) Dehydrate(ctx context.Context, req *cloudfiles.Request) error {
+	if m.dehydrateVeto {
+		return errors.New("refused (serve -dehydrate-veto)")
+	}
+	if m.dehydrateSelf {
+		path := req.Path
+		go func() {
+			time.Sleep(200 * time.Millisecond) // after the answer has gone out
+			t0 := time.Now()
+			err := cloudfiles.Dehydrate(path)
+			m.log("notify_self_dehydrate", "path", path, "ms", time.Since(t0).Milliseconds(), "err", fmt.Sprint(err))
+		}()
+	}
+	return nil
 }
 
 func (m *mirror) rel(local string) (string, error) {

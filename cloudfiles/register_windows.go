@@ -143,6 +143,10 @@ func buffer(b []byte) (*streams.IBuffer, error) {
 // Register registers r with Explorer (or updates the registration with the
 // same id). The folder must exist, be on NTFS and not be under %TEMP%.
 func Register(r SyncRoot) error {
+	return bounded(OpLimit, "register "+r.ID, func() error { return register(r) })
+}
+
+func register(r SyncRoot) error {
 	if r.ID == "" || r.Path == "" || r.DisplayName == "" {
 		return errors.New("cloudfiles: a sync root needs an id, a path and a display name")
 	}
@@ -218,6 +222,10 @@ func Register(r SyncRoot) error {
 // never hydrated stay behind as files that cannot be opened; the caller
 // deals with the folder (filex's uninstall leaves it to the user).
 func Unregister(id string) error {
+	return bounded(OpLimit, "unregister "+id, func() error { return unregister(id) })
+}
+
+func unregister(id string) error {
 	return withWinRT(func() error {
 		if err := provider.StorageProviderSyncRootManagerUnregister(id); err != nil {
 			return fmt.Errorf("cloudfiles: unregister %s: %w", id, err)
@@ -227,8 +235,33 @@ func Unregister(id string) error {
 }
 
 // Registered reports whether a sync root with id is registered.
-func Registered(id string) (bool, error) {
+func Registered(id string) (found bool, err error) {
+	err = bounded(OpLimit, "look up "+id, func() (e error) {
+		found, e = registered(id)
+		return e
+	})
+	return found, err
+}
+
+func registered(id string) (bool, error) {
+	_, found, err := lookUp(id)
+	return found, err
+}
+
+// Registration reads back how the root with id is registered: what a newer
+// filex compares with what it would register now, to re-register a root an
+// older one left with other policies.
+func Registration(id string) (info RootInfo, found bool, err error) {
+	err = bounded(OpLimit, "look up "+id, func() (e error) {
+		info, found, e = lookUp(id)
+		return e
+	})
+	return info, found, err
+}
+
+func lookUp(id string) (RootInfo, bool, error) {
 	var found bool
+	var ri RootInfo
 	err := withWinRT(func() error {
 		info, err := provider.StorageProviderSyncRootManagerGetSyncRootInformationForId(id)
 		if err != nil {
@@ -242,12 +275,20 @@ func Registered(id string) (bool, error) {
 			return fmt.Errorf("cloudfiles: look up %s: %w", id, err)
 		}
 		if info != nil {
-			info.Release()
+			defer info.Release()
 			found = true
+			m, err := info.GetHydrationPolicyModifier()
+			if err != nil {
+				return fmt.Errorf("cloudfiles: policy of %s: %w", id, err)
+			}
+			ri.AutoDehydrate = m&provider.StorageProviderHydrationPolicyModifierAutoDehydrationAllowed != 0
+			if v, err := info.GetVersion(); err == nil {
+				ri.Version = v
+			}
 		}
 		return nil
 	})
-	return found, err
+	return ri, found, err
 }
 
 // RegisterLowLevel registers path with the cloud filter only
@@ -255,6 +296,10 @@ func Registered(id string) (bool, error) {
 // navigation pane entry and no HKLM SyncRootManager key. The spike uses it
 // to tell a WinRT problem from a filter problem; filex does not.
 func RegisterLowLevel(r SyncRoot) error {
+	return bounded(OpLimit, "CfRegisterSyncRoot "+r.Path, func() error { return registerLowLevel(r) })
+}
+
+func registerLowLevel(r SyncRoot) error {
 	if err := loadAPI(); err != nil {
 		return err
 	}
@@ -306,6 +351,10 @@ func RegisterLowLevel(r SyncRoot) error {
 
 // UnregisterLowLevel is CfUnregisterSyncRoot(path).
 func UnregisterLowLevel(path string) error {
+	return bounded(OpLimit, "CfUnregisterSyncRoot "+path, func() error { return unregisterLowLevel(path) })
+}
+
+func unregisterLowLevel(path string) error {
 	if err := loadAPI(); err != nil {
 		return err
 	}

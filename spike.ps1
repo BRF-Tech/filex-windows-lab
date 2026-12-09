@@ -61,9 +61,12 @@ function WaitUntil([scriptblock]$Cond, [int]$Seconds = 10) {
 # lab run 2 one `cfspike dehydrate` waited 20 minutes, until serve's own
 # limit, and every check after it met a stopped provider.
 $CfSeconds = 90
-function Cf {
-  $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
-  foreach ($a in $args) { $psi.ArgumentList.Add([string]$a) }
+function Cf { Run $Exe $args $CfSeconds }
+# Runs File with ArgList, waits at most Seconds; stdout, or a throw with the
+# exit code and stderr.
+function Run([string]$File, [object[]]$ArgList, [int]$Seconds) {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new($File)
+  foreach ($a in $ArgList) { $psi.ArgumentList.Add([string]$a) }
   $psi.UseShellExecute = $false
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
@@ -72,14 +75,32 @@ function Cf {
   $p = [System.Diagnostics.Process]::Start($psi)
   $so = $p.StandardOutput.ReadToEndAsync()
   $se = $p.StandardError.ReadToEndAsync()
-  if (-not $p.WaitForExit($CfSeconds * 1000)) {
+  $what = "$(Split-Path -Leaf $File) $($ArgList -join ' ')"
+  if (-not $p.WaitForExit($Seconds * 1000)) {
     try { $p.Kill($true) } catch { }
-    throw "cfspike $($args -join ' ') did not finish within $CfSeconds s"
+    throw "$what did not finish within $Seconds s"
   }
   $p.WaitForExit()
   $err = "$($se.Result)".Trim()
-  if ($p.ExitCode -ne 0) { throw "cfspike $($args -join ' ') exited $($p.ExitCode): $err" }
+  if ($p.ExitCode -ne 0) { throw "$what exited $($p.ExitCode): $err" }
   $so.Result
+}
+# Explorer's context menu verb on one file, in its own process (verb.ps1).
+function ShellVerb([string]$Path, [string]$Verb, [int]$Seconds = 40) {
+  "$(Run 'pwsh' @('-NoProfile', '-STA', '-File', (Join-Path $PSScriptRoot 'verb.ps1'), '-Path', $Path, '-Verb', $Verb) $Seconds)".Trim()
+}
+# cfspike dehydrate with a wait limit, and the file's state after it.
+function WithinDehydrate([string]$Path, [string]$Within) {
+  $t = [System.Diagnostics.Stopwatch]::StartNew()
+  $r = try { [void](Cf dehydrate -within $Within $Path); 'done' } catch { "$($_.Exception.Message)" }
+  $s = State $Path
+  "$r after $($t.ElapsedMilliseconds) ms; on_disk=$($s.on_disk) in_sync=$($s.in_sync) unpinned=$($s.unpinned) pinned=$($s.pinned)"
+}
+function PathEvents([string]$Name, [string]$Leaf) { @(Events $Name | Where-Object { "$($_.path)" -like "*\$Leaf" }) }
+function Asker($Events) {
+  if (-not $Events.Count) { return 'not asked' }
+  $e = $Events[-1]
+  "asked by $(Split-Path -Leaf "$($e.image)") reason=$($e.reason) flags=$($e.flags)"
 }
 function Prop($Obj, [string]$Name) { $q = $Obj.PSObject.Properties[$Name]; if ($q) { $q.Value } }
 # CfDehydratePlaceholder from the provider's own process (serve
@@ -261,13 +282,16 @@ Check 'hydrate from the provider''s own process (what "Always keep" will do)' {
   $s = State $p; Assert ($s.on_disk -gt 0) "on_disk $($s.on_disk)"
   "$($e.ms) ms"
 }
-Check "CfDehydratePlaceholder from another process (auto-dehydration allowed: $AutoDehydrate)" -Info {
+# Runs 2-5: on a root registered without auto-dehydration (one, create) a
+# CfDehydratePlaceholder from another process never finished, with or without
+# NOTIFY_DEHYDRATE; with it (batch) 15-31 ms. Every call from here on has a
+# limit (cfspike -within: overlapped call, then CancelIoEx).
+Check "another process frees up space, limited to 10 s (auto-dehydration: $AutoDehydrate)" -Info {
   $p = Join-Path $root 'many\f001.txt'
   [void](Hash $p)
-  $CfSeconds = 30
-  $t = [System.Diagnostics.Stopwatch]::StartNew()
-  $r = try { Cf dehydrate $p; 'done' } catch { "$($_.Exception.Message)" }
-  "$r after $($t.ElapsedMilliseconds) ms; on_disk after=$((State $p).on_disk)"
+  $r = WithinDehydrate $p '10s'
+  $after = try { $e = SelfDehydrate $p; "then the provider frees it in $($e.ms) ms, re-read ok=$((Hash $p) -eq $srcHash['many\f001.txt'])" } catch { "then the provider: $($_.Exception.Message)" }
+  "$r; $after"
 }
 Check 'attrib +P / +U set the pin attributes Explorer uses' -Info {
   $p = Join-Path $root 'docs\a.txt'
@@ -360,26 +384,97 @@ Check 'a cancelled read reaches the provider (CANCEL_FETCH_DATA)' -Info {
     "cancel seen=$seen; failed fetches=$(@(Events 'fetch_data_failed').Count)"
   } finally { [void](StopServe $s2) }
 }
-Check 'another process frees up space while the provider asks to be told (NOTIFY_DEHYDRATE)' -Info {
-  # Run 3: with the callback registered, a CfDehydratePlaceholder from
-  # another process waited for ever after the provider's answer, on both
-  # systems. The product connects without it; this records whether that
-  # still holds.
-  $s3 = StartServe @('-dehydrate-notify')
-  try {
+# ---- freeing space: who may, and what waits (#432, the "Free up space" hang) --
+# Session A: the provider frees files marked unpinned, as the engine does.
+$sA = StartServe @('-unpinwatch')
+try {
+  Check 'another process frees up space while the provider frees the same file' -Info {
+    $p = Join-Path $root 'many\f002.txt'
+    [void](Hash $p)
+    $err = Join-Path $Out 'f002.stderr'
+    $t = [System.Diagnostics.Stopwatch]::StartNew()
+    $ext = Start-Process -FilePath $Exe -ArgumentList 'dehydrate', '-within', '40s', $p -PassThru -NoNewWindow -RedirectStandardError $err
+    Start-Sleep -Seconds 3
+    $pending = -not $ext.HasExited
+    $s = State $p
+    $mid = "after 3 s pending=$pending on_disk=$($s.on_disk) unpinned=$($s.unpinned) pinned=$($s.pinned) in_sync=$($s.in_sync)"
+    $self = try { $e = SelfDehydrate $p; "provider freed it in $($e.ms) ms" } catch { "provider: $($_.Exception.Message)" }
+    $end = if ($ext.WaitForExit(15000)) {
+      "external exited $($ext.ExitCode) at $($t.ElapsedMilliseconds) ms $((Get-Content -Raw -LiteralPath $err -ErrorAction SilentlyContinue) -replace '\s+', ' ')"
+    } else { try { $ext.Kill() } catch { }; 'external still waiting 15 s later (killed)' }
+    "$mid; $self; $end"
+  }
+  Check 'attrib -P +U: the provider frees the file (the engine''s way)' -Info {
+    $p = Join-Path $root 'many\f003.txt'
+    [void](Hash $p)
+    $t = [System.Diagnostics.Stopwatch]::StartNew()
+    attrib -P +U $p
+    $freed = WaitUntil { (State $p).on_disk -eq 0 } 20
+    $e = @(PathEvents 'unpin_dehydrate' 'f003.txt')
+    "freed=$freed after $($t.ElapsedMilliseconds) ms; provider frees=$($e.Count) $(if ($e.Count) { "($($e[-1].ms) ms, err $($e[-1].err))" })"
+  }
+  Check 'Explorer''s "Free up space" (shell verb, its own process)' -Info {
+    $p = Join-Path $root 'many\f004.txt'
+    [void](Hash $p)
+    $t = [System.Diagnostics.Stopwatch]::StartNew()
+    $v = try { ShellVerb $p 'Free up space' } catch { "verb: $($_.Exception.Message)" }
+    $freed = WaitUntil { (State $p).on_disk -eq 0 } 20
+    $s = State $p
+    $e = @(PathEvents 'unpin_dehydrate' 'f004.txt')
+    "$v; freed=$freed after $($t.ElapsedMilliseconds) ms; unpinned=$($s.unpinned); provider frees on +U=$($e.Count)"
+  }
+} finally { [void](StopServe $sA) }
+# Session B: the provider is asked (NOTIFY_DEHYDRATE), says yes, then frees
+# the file itself; it also frees files marked unpinned.
+$sB = StartServe @('-dehydrate-notify', '-dehydrate-self', '-unpinwatch')
+try {
+  Check 'another process frees up space; the provider is asked, says yes, then frees it itself' -Info {
     $p = Join-Path $root 'many\f100.txt'
     [void](Hash $p)
-    $CfSeconds = 30
-    $t = [System.Diagnostics.Stopwatch]::StartNew()
-    $r = try { Cf dehydrate $p; 'done' } catch { "$($_.Exception.Message)" }
-    $acks = @(Events 'ack_dehydrate' | Where-Object { $_.path -like '*f100.txt' }).Count
-    "$r after $($t.ElapsedMilliseconds) ms; answers sent=$acks; on_disk after=$((State $p).on_disk)"
-  } finally { [void](StopServe $s3) }
+    $r = WithinDehydrate $p '30s'
+    $sd = @(PathEvents 'notify_self_dehydrate' 'f100.txt' | ForEach-Object { "$($_.ms) ms err $($_.err)" })
+    "$r; $(Asker @(PathEvents 'dehydrate' 'f100.txt')); answers=$(@(PathEvents 'ack_dehydrate' 'f100.txt').Count); provider frees: $($sd -join ', ')"
+  }
+  Check 'Explorer''s "Free up space" with the provider asked (NOTIFY_DEHYDRATE)' -Info {
+    $p = Join-Path $root 'many\f101.txt'
+    [void](Hash $p)
+    $v = try { ShellVerb $p 'Free up space' } catch { "verb: $($_.Exception.Message)" }
+    $freed = WaitUntil { (State $p).on_disk -eq 0 } 20
+    "$v; freed=$freed; $(Asker @(PathEvents 'dehydrate' 'f101.txt')); provider frees on +U=$(@(PathEvents 'unpin_dehydrate' 'f101.txt').Count)"
+  }
+  [void](Hash (Join-Path $root 'many\f103.txt'))
+} finally { [void](StopServe $sB) }
+# Session C: the provider is asked and refuses.
+$sC = StartServe @('-dehydrate-notify', '-dehydrate-veto')
+try {
+  Check 'another process frees up space; the provider refuses' -Info {
+    $p = Join-Path $root 'many\f102.txt'
+    [void](Hash $p)
+    "$(WithinDehydrate $p '30s'); $(Asker @(PathEvents 'dehydrate' 'f102.txt'))"
+  }
+} finally { [void](StopServe $sC) }
+Check 'another process frees up space with the provider stopped, limited to 10 s' -Info {
+  WithinDehydrate (Join-Path $root 'many\f103.txt') '10s'
 }
 Check 'reading with the provider stopped fails, not hangs' -Info {
   $t = [System.Diagnostics.Stopwatch]::StartNew()
   try { [void][System.IO.File]::ReadAllBytes((Join-Path $root 'many\f150.txt')); "read succeeded after $($t.ElapsedMilliseconds) ms" }
   catch { "failed after $($t.ElapsedMilliseconds) ms: $($_.Exception.InnerException.Message)$($_.Exception.Message)" }
+}
+
+# A root an older filex registered without auto-dehydration is registered
+# again with it (Registration reads the policy back); what is on the disk
+# must survive the update.
+if ($Register -eq 'winrt' -and -not $AutoDehydrate) {
+  Check 'registering again with auto-dehydration updates the root and keeps its files' -Info {
+    $p = Join-Path $root 'random-10m.bin'
+    $before = State $p
+    Cf register -id $id -root $root -autodehydrate
+    $r = Cf registered -id $id | Out-String | ConvertFrom-Json
+    $after = State $p
+    $rs = State $root
+    "auto_dehydrate=$($r.auto_dehydrate); random-10m.bin on_disk $($before.on_disk) -> $($after.on_disk), placeholder=$($after.placeholder); root partial=$($rs.partial)"
+  }
 }
 
 # ---- unregister -----------------------------------------------------------------

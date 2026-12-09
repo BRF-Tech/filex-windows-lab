@@ -104,8 +104,8 @@ func UserSID() (string, error) {
 // removing a root from Explorer does to what stays on the disk). A file
 // must be fully here: Windows refuses to revert one whose bytes are not.
 func Revert(path string) error {
-	return withHandle(path, true, "revert placeholder", func(h windows.Handle) uintptr {
-		r, _, _ := procCfRevertPlaceholder.Call(uintptr(h), 0, 0)
+	return withHandleAsync(path, true, "revert placeholder", OpLimit, nil, func(h windows.Handle, ov *windows.Overlapped) uintptr {
+		r, _, _ := procCfRevertPlaceholder.Call(uintptr(h), 0, uintptr(unsafe.Pointer(ov)))
 		return r
 	})
 }

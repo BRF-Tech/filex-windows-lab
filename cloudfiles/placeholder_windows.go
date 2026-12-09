@@ -62,6 +62,10 @@ func fsMetadata(p Placeholder) cfFsMetadata {
 // CreatePlaceholder creates p in dir (absolute), one entry per platform
 // call.
 func CreatePlaceholder(dir string, p Placeholder) error {
+	return bounded(OpLimit, "create placeholder "+p.Name+" in "+dir, func() error { return createPlaceholder(dir, p) })
+}
+
+func createPlaceholder(dir string, p Placeholder) error {
 	if err := loadAPI(); err != nil {
 		return err
 	}
@@ -88,13 +92,16 @@ func CreatePlaceholder(dir string, p Placeholder) error {
 // open opens path for a placeholder call. write asks for the access the
 // platform requires to change a placeholder (WRITE_DAC, which a read-only
 // file still allows its owner; FILE_WRITE_DATA as the fallback).
-func open(path string, write bool) (windows.Handle, error) {
+func open(path string, write bool) (windows.Handle, error) { return openFlags(path, write, 0) }
+
+// openFlags is open with more flags (FILE_FLAG_OVERLAPPED).
+func openFlags(path string, write bool, extra uint32) (windows.Handle, error) {
 	p, err := utf16Ptr(path)
 	if err != nil {
 		return 0, err
 	}
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
-	flags := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS)
+	flags := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS) | extra
 	access := uint32(windows.FILE_READ_ATTRIBUTES)
 	if write {
 		access |= windows.WRITE_DAC
@@ -159,9 +166,10 @@ func UpdatePlaceholder(path string, p Placeholder, opt UpdateOptions) error {
 	if opt.KeepMetadata {
 		metaPtr = nil
 	}
-	return withHandle(path, true, "update placeholder", func(h windows.Handle) uintptr {
-		var usn int64
-		r, _, _ := procCfUpdatePlaceholder.Call(uintptr(h), uintptr(metaPtr), uintptr(idPtr), uintptr(len(id)), 0, 0, flags, uintptr(unsafe.Pointer(&usn)), 0)
+	// No UpdateUsn (it is optional): on an overlapped call Windows writes it
+	// at completion, after this frame is gone.
+	return withHandleAsync(path, true, "update placeholder", OpLimit, nil, func(h windows.Handle, ov *windows.Overlapped) uintptr {
+		r, _, _ := procCfUpdatePlaceholder.Call(uintptr(h), uintptr(metaPtr), uintptr(idPtr), uintptr(len(id)), 0, 0, flags, 0, uintptr(unsafe.Pointer(ov)))
 		runtime.KeepAlive(&meta)
 		runtime.KeepAlive(id)
 		return r
@@ -175,10 +183,12 @@ func SetInSync(path string, inSync bool) error {
 	if inSync {
 		state = cfInSyncStateInSync
 	}
-	return withHandle(path, true, "set in-sync state", func(h windows.Handle) uintptr {
-		var usn int64
-		r, _, _ := procCfSetInSyncState.Call(uintptr(h), state, 0, uintptr(unsafe.Pointer(&usn)))
-		return r
+	return bounded(OpLimit, "set in-sync state "+path, func() error {
+		return withHandle(path, true, "set in-sync state", func(h windows.Handle) uintptr {
+			var usn int64
+			r, _, _ := procCfSetInSyncState.Call(uintptr(h), state, 0, uintptr(unsafe.Pointer(&usn)))
+			return r
+		})
 	})
 }
 
@@ -188,27 +198,37 @@ func SetPin(path string, pin Pin, recurse bool) error {
 	if recurse {
 		flags = cfSetPinFlagRecurse
 	}
-	return withHandle(path, false, "set pin state", func(h windows.Handle) uintptr {
-		r, _, _ := procCfSetPinState.Call(uintptr(h), uintptr(pin), flags, 0)
+	return withHandleAsync(path, false, "set pin state", OpLimit, nil, func(h windows.Handle, ov *windows.Overlapped) uintptr {
+		r, _, _ := procCfSetPinState.Call(uintptr(h), uintptr(pin), flags, uintptr(unsafe.Pointer(ov)))
 		return r
 	})
 }
 
 // Hydrate brings the whole file at path here (FETCH_DATA through the
-// connection, which must be open). It blocks until it is done.
+// connection, which must be open). It blocks until it is done, or until
+// HydrateStall passes without a byte arriving.
 func Hydrate(path string) error {
-	return withHandle(path, false, "hydrate", func(h windows.Handle) uintptr {
+	var last int64 = -1
+	progress := func() bool {
+		st, err := getState(path)
+		if err != nil || st.OnDisk <= last {
+			return false
+		}
+		last = st.OnDisk
+		return true
+	}
+	return withHandleAsync(path, false, "hydrate", HydrateStall, progress, func(h windows.Handle, ov *windows.Overlapped) uintptr {
 		eof := int64(cfEOF)
-		r, _, _ := procCfHydratePlaceholder.Call(uintptr(h), 0, uintptr(eof), 0, 0)
+		r, _, _ := procCfHydratePlaceholder.Call(uintptr(h), 0, uintptr(eof), 0, uintptr(unsafe.Pointer(ov)))
 		return r
 	})
 }
 
 // Dehydrate frees the local bytes of the file at path; it must be in sync.
 func Dehydrate(path string) error {
-	return withHandle(path, true, "dehydrate", func(h windows.Handle) uintptr {
+	return withHandleAsync(path, true, "dehydrate", OpLimit, nil, func(h windows.Handle, ov *windows.Overlapped) uintptr {
 		eof := int64(cfEOF)
-		r, _, _ := procCfDehydratePlaceholder.Call(uintptr(h), 0, uintptr(eof), 0, 0)
+		r, _, _ := procCfDehydratePlaceholder.Call(uintptr(h), 0, uintptr(eof), 0, uintptr(unsafe.Pointer(ov)))
 		return r
 	})
 }
@@ -232,9 +252,8 @@ func Convert(path string, identity []byte, markInSync, dehydrate bool) error {
 	if len(id) > 0 {
 		idPtr = unsafe.Pointer(&id[0])
 	}
-	return withHandle(path, true, "convert to placeholder", func(h windows.Handle) uintptr {
-		var usn int64
-		r, _, _ := procCfConvertToPlaceholder.Call(uintptr(h), uintptr(idPtr), uintptr(len(id)), flags, uintptr(unsafe.Pointer(&usn)), 0)
+	return withHandleAsync(path, true, "convert to placeholder", OpLimit, nil, func(h windows.Handle, ov *windows.Overlapped) uintptr {
+		r, _, _ := procCfConvertToPlaceholder.Call(uintptr(h), uintptr(idPtr), uintptr(len(id)), flags, 0, uintptr(unsafe.Pointer(ov)))
 		runtime.KeepAlive(id)
 		return r
 	})
@@ -252,7 +271,10 @@ func GetState(path string) (st State, err error) {
 	if err := loadAPI(); err != nil {
 		return State{}, err
 	}
-	exposed(func() { st, err = getState(path) })
+	err = bounded(OpLimit, "state of "+path, func() (e error) {
+		exposed(func() { st, e = getState(path) })
+		return e
+	})
 	return st, err
 }
 

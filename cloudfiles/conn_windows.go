@@ -148,8 +148,10 @@ func (c *Conn) Close() error {
 	c.closing = true
 	c.mu.Unlock()
 
-	r, _, _ := procCfDisconnectSyncRoot.Call(uintptr(c.key))
-	err := hresult(r)
+	err := bounded(OpLimit, "disconnect "+c.root, func() error {
+		r, _, _ := procCfDisconnectSyncRoot.Call(uintptr(c.key))
+		return hresult(r)
+	})
 	conns.Delete(c.id)
 	c.stop()
 	c.wg.Wait()
@@ -323,7 +325,8 @@ func onCallback(t int32, info *cfCallbackInfo, params unsafe.Pointer) {
 		c.log("cancel_fetch_placeholders", "path", req.Path, "cancelled", n)
 
 	case cfCallbackTypeNotifyDehydrate:
-		c.log("dehydrate", "path", req.Path, "reason", (*cfDehydrateParams)(u).Reason)
+		dp := (*cfDehydrateParams)(u)
+		c.log("dehydrate", "path", req.Path, "reason", dp.Reason, "flags", dp.Flags, "pid", req.Process.PID, "image", req.Process.ImagePath)
 		c.spawn("dehydrate", func() {
 			status := uint32(statusSuccess)
 			if err := c.p.Dehydrate(c.ctx, req); err != nil {

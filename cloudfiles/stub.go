@@ -16,6 +16,7 @@ func Supported() error                                           { return ErrUns
 func Register(SyncRoot) error                                    { return ErrUnsupported }
 func Unregister(string) error                                    { return ErrUnsupported }
 func Registered(string) (bool, error)                            { return false, ErrUnsupported }
+func Registration(string) (RootInfo, bool, error)                { return RootInfo{}, false, ErrUnsupported }
 func RegisterLowLevel(SyncRoot) error                            { return ErrUnsupported }
 func UnregisterLowLevel(string) error                            { return ErrUnsupported }
 func CreatePlaceholder(string, Placeholder) error                { return ErrUnsupported }

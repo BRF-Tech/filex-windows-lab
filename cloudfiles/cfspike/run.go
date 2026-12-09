@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -49,11 +50,11 @@ func run(cmd string, args []string) error {
 		r := cloudfiles.SyncRoot{ID: *id, Path: *root, DisplayName: *name, Icon: os.ExpandEnv(expandWin(*icon)), Version: "1", AutoDehydrate: *autoDehydrate}
 		switch {
 		case cmd == "registered":
-			ok, err := cloudfiles.Registered(*id)
+			info, ok, err := cloudfiles.Registration(*id)
 			if err != nil {
 				return err
 			}
-			printJSON(map[string]any{"id": *id, "registered": ok})
+			printJSON(map[string]any{"id": *id, "registered": ok, "auto_dehydrate": info.AutoDehydrate, "version": info.Version})
 			return nil
 		case cmd == "register" && *low:
 			return cloudfiles.RegisterLowLevel(r)
@@ -77,6 +78,9 @@ func run(cmd string, args []string) error {
 		selfHydrate := fs.String("selfhydrate", "", "file that, when it appears, names a path this process hydrates itself (CfHydratePlaceholder from the provider's own process)")
 		selfDehydrate := fs.String("selfdehydrate", "", "file that, when it appears, names a path this process frees itself (CfDehydratePlaceholder from the provider's own process, as the engine does)")
 		dehydrateNotify := fs.Bool("dehydrate-notify", false, "register NOTIFY_DEHYDRATE (the provider is asked before Windows frees a file's space)")
+		dehydrateVeto := fs.Bool("dehydrate-veto", false, "with -dehydrate-notify: refuse every dehydration asked")
+		dehydrateSelf := fs.Bool("dehydrate-self", false, "with -dehydrate-notify: allow, then free the file from this process as well")
+		unpinWatch := fs.Bool("unpinwatch", false, "watch the root and free files marked unpinned (attrib +U, Explorer's Free up space) from this process, as the engine does")
 		selfList := fs.String("selflist", "", "file that, when it appears, names a folder this process lists itself (does a listing from the provider's own process make Windows ask it for the folder?)")
 		if err := fs.Parse(args); err != nil {
 			return err
@@ -90,12 +94,31 @@ func run(cmd string, args []string) error {
 			return err
 		}
 		defer lg.close()
-		p := &mirror{root: *root, src: *src, delay: *delay, log: lg.event}
+		p := &mirror{root: *root, src: *src, delay: *delay, log: lg.event, dehydrateVeto: *dehydrateVeto, dehydrateSelf: *dehydrateSelf}
 		conn, err := cloudfiles.Connect(*root, p, cloudfiles.ConnectOptions{Populate: mode, Log: lg.event, DehydrateNotify: *dehydrateNotify})
 		if err != nil {
 			return err
 		}
 		lg.event("connected", "root", *root, "src", *src, "populate", mode.String())
+		if *unpinWatch {
+			wctx, wcancel := context.WithCancel(context.Background())
+			defer wcancel()
+			go func() {
+				err := cloudfiles.WatchTree(wctx, *root, func(path string) {
+					st, err := cloudfiles.GetState(path)
+					if err != nil || !st.Placeholder || !st.Unpinned || st.OnDisk == 0 || !st.InSync {
+						return
+					}
+					t0 := time.Now()
+					err = cloudfiles.Dehydrate(path)
+					if err == nil {
+						err = cloudfiles.SetPin(path, cloudfiles.PinUnspecified, false)
+					}
+					lg.event("unpin_dehydrate", "path", path, "ms", time.Since(t0).Milliseconds(), "err", fmt.Sprint(err))
+				})
+				lg.event("unpin_watch_ended", "err", fmt.Sprint(err))
+			}()
+		}
 		if *ready != "" {
 			if err := os.WriteFile(*ready, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
 				_ = conn.Close()
@@ -193,8 +216,17 @@ func run(cmd string, args []string) error {
 		return nil
 
 	case "hydrate", "dehydrate", "pin", "unpin":
+		within := fs.Duration("within", 0, "wait limit (cloudfiles.OpLimit; HydrateStall for hydrate); 0 keeps the package's")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		args = fs.Args()
 		if len(args) != 1 {
-			return fmt.Errorf("%s PATH", cmd)
+			return fmt.Errorf("%s [-within D] PATH", cmd)
+		}
+		if *within > 0 {
+			cloudfiles.OpLimit = *within
+			cloudfiles.HydrateStall = *within
 		}
 		switch cmd {
 		case "hydrate":
