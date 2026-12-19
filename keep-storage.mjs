@@ -1,8 +1,11 @@
-// The storage keep-e2e works in, on the fresh `filex serve` keep.ps1 started:
-// a local one named docs, made by the administrator the server was started
-// with. Its per-item access control is left at the default (on): the run's
-// own-folder phase signs up an account with a folder of its own, which the
-// server makes only on such a storage.
+// The storage keep-e2e works in, on a fresh `filex serve`: a local one named
+// docs, made by the administrator the server was started with. Its per-item
+// access control is left at the default (on): the run's own-folder phase
+// signs up an account with a folder of its own, which the server makes only
+// on such a storage (lesson #2389: `rbac_enabled: false` turns that phase red).
+// One script for every runner of keep-e2e against a server of its own: the
+// Linux one (scripts/chain/job/desktop.sh) and the Windows lab's keep.ps1,
+// which gets a copy beside it (packaging/windows-lab/assemble.sh).
 //
 //   SERVER=... EMAIL=... PASSWORD=... STORE=<dir> node keep-storage.mjs
 const { SERVER, EMAIL, PASSWORD, STORE } = process.env;

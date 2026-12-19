@@ -7,11 +7,12 @@
 # own folder kept by itself (named after its owner, taken over again after
 # "Keep online only", nothing downloaded twice).
 #
-#   ./keep.ps1 -Filex <built filex checkout> -Choice 1|0 -Out <dir> [-Root2Base <dir>]
+#   ./keep.ps1 -Filex <built filex checkout> -Choice 1|0 -Out <dir> [-Root2Base <dir>] [-Server <filex.exe>]
 #
-# The checkout is built first (keep.yml): the UI, bin\filex.exe, the desktop
-# app and its CLI. The server, its administrator and every password are made
-# up here for the run and end with it; nothing is read from a secret.
+# The checkout is built first (keep.yml): the UI, bin\filex.exe (or the
+# -Server given, relative to the checkout), the desktop app and its CLI.
+# The server, its administrator and every password are made up here for the
+# run and end with it; nothing is read from a secret.
 # -Choice answers the unkeep question: 1 leaves the local copy, 0 moves it to
 # the Recycle Bin.
 param(
@@ -19,11 +20,12 @@ param(
   [ValidateSet('0', '1')][string]$Choice = '1',
   [Parameter(Mandatory)][string]$Out,
   [string]$Root2Base = '',
+  [string]$Server = 'bin\filex.exe',
   [int]$Port = 5299
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Out | Out-Null
-$exe = Join-Path $Filex 'bin\filex.exe'
+$exe = if ([IO.Path]::IsPathRooted($Server)) { $Server } else { Join-Path $Filex $Server }
 if (-not (Test-Path $exe)) { throw "no $exe - build the checkout first" }
 $desktop = Join-Path $Filex 'desktop'
 $cli = Join-Path $desktop 'build\bin\filex.exe'
@@ -72,7 +74,10 @@ try {
 
   $env:SERVER = $url; $env:EMAIL = $adminEmail; $env:PASSWORD = $adminPw; $env:STORE = $store
   try {
-    node (Join-Path $PSScriptRoot 'keep-storage.mjs')
+    # The lab's copy beside this script, else the checkout's own.
+    $storage = Join-Path $PSScriptRoot 'keep-storage.mjs'
+    if (-not (Test-Path $storage)) { $storage = Join-Path $desktop 'scripts\lib\keep-storage.mjs' }
+    node $storage
     if ($LASTEXITCODE) { throw "keep-storage.mjs exited $LASTEXITCODE" }
   } finally {
     Remove-Item Env:SERVER, Env:EMAIL, Env:PASSWORD, Env:STORE -ErrorAction SilentlyContinue
