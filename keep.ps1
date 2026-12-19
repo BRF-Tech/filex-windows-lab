@@ -54,7 +54,8 @@ $serverEnv = @{
 }
 foreach ($k in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $serverEnv[$k]) }
 try {
-  $server = Start-Process -FilePath $exe -ArgumentList 'serve' -PassThru -NoNewWindow `
+  # Not $server: PowerShell names are case-blind, and -Server is a [string].
+  $serve = Start-Process -FilePath $exe -ArgumentList 'serve' -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $Out 'server.stdout') -RedirectStandardError (Join-Path $Out 'server.stderr')
 } finally {
   foreach ($k in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) }
@@ -65,7 +66,7 @@ try {
   $deadline = (Get-Date).AddSeconds(90)
   $up = $false
   while (-not $up -and (Get-Date) -lt $deadline) {
-    if ($server.HasExited) { throw "filex serve exited ($($server.ExitCode)); see server.stderr" }
+    if ($serve.HasExited) { throw "filex serve exited ($($serve.ExitCode)); see server.stderr" }
     try { $up = (Invoke-WebRequest -Uri "$url/healthz" -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode -eq 200 } catch { $up = $false }
     if (-not $up) { Start-Sleep -Seconds 1 }
   }
@@ -106,7 +107,7 @@ try {
     Pop-Location
   }
 } finally {
-  if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+  if ($serve -and -not $serve.HasExited) { Stop-Process -Id $serve.Id -Force -ErrorAction SilentlyContinue }
   foreach ($k in 'FILEX_SERVER', 'FILEX_EMAIL', 'FILEX_PASSWORD', 'FILEX_STORAGE', 'FILEX_TEST_DIALOG_CHOICE', 'FILEX_TEST_ROOT2_BASE') {
     Remove-Item "Env:$k" -ErrorAction SilentlyContinue
   }
