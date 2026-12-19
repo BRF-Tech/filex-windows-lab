@@ -74,6 +74,9 @@ jobs:
         env:
           NODE_OPTIONS: "--max-old-space-size=4096"
           CGO_ENABLED: "0"
+          # Cypress is filex's browser suite, not this one, and has no
+          # Windows arm64 build: its postinstall fails the install there.
+          CYPRESS_INSTALL_BINARY: "0"
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile
