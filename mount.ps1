@@ -111,8 +111,9 @@ try {
     $copy = (Get-ChildItem $store -Filter 'plan (conflict *.txt').Name
     Same 'the second copy' (OnServer $copy) "MINE++`nmine`n"
     Same 'the file' (OnServer 'plan.txt') 'somebody else'
+    # Until the close is done - Windows does it after Dispose - S: has its own bytes.
+    WaitUntil 'S: says so in its window' { "$(Get-Content -Raw (Join-Path $Out 'second.stderr'))".Contains($copy) }
     Same 'S:, opened again' (Get-Content -LiteralPath 'S:\plan.txt' -Raw) 'somebody else'
-    WaitUntil 'S: says so in its window' { (Get-Content -Raw (Join-Path $Out 'second.stderr')) -like "*$copy*" }
   }
   Check 'a file of 150 MB reads whole, and again from the cache' {
     $big = Join-Path $base 'big.bin'
