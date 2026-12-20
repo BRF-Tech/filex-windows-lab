@@ -63,6 +63,8 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+// PowerShell does not tell names apart by case: a method must not be called what
+// a constant is (WRITE, DELETE).
 public static class W32 {
   public const uint READ = 0x80000000, WRITE = 0x40000000, DELETE = 0x00010000;
   public const uint CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_EXISTING = 3, OPEN_ALWAYS = 4;
@@ -87,13 +89,13 @@ public static class W32 {
     Check(h != new IntPtr(-1), "CreateFile " + n);
     return h;
   }
-  public static void Write(IntPtr h, string s) {
+  public static void Put(IntPtr h, string s) {
     byte[] b = Encoding.UTF8.GetBytes(s); int w;
     Check(WriteFile(h, b, b.Length, out w, IntPtr.Zero), "WriteFile");
   }
   public static void Flush(IntPtr h) { Check(FlushFileBuffers(h), "FlushFileBuffers"); }
   public static void Close(IntPtr h) { Check(CloseHandle(h), "CloseHandle"); }
-  public static void Delete(string n) { Check(DeleteFileW(n), "DeleteFile " + n); }
+  public static void Remove(string n) { Check(DeleteFileW(n), "DeleteFile " + n); }
   public static void Move(string a, string b, uint f) { Check(MoveFileExW(a, b, f), "MoveFileEx " + a + " -> " + b); }
   public static void Replace(string a, string b, string c) { Check(ReplaceFileW(a, b, c, 0, IntPtr.Zero, IntPtr.Zero), "ReplaceFile " + a); }
   // Presses a common dialog's default button (Save) once it is up.
@@ -184,9 +186,9 @@ try {
   Step 'create, close, delete, create again, write (a save window that tries the name)' {
     $f = "$Drive\try-delete.txt"
     [W32]::Close([W32]::Open($f, $rw, 0, [W32]::CREATE_NEW, [W32]::NORMAL))
-    [W32]::Delete($f)
+    [W32]::Remove($f)
     $h = [W32]::Open($f, $rw, 1, [W32]::CREATE_ALWAYS, [W32]::NORMAL)
-    [W32]::Write($h, 'saved after the try')
+    [W32]::Put($h, 'saved after the try')
     [W32]::Close($h)
     Reads 'try-delete.txt' 'saved after the try'
   }
@@ -194,7 +196,7 @@ try {
     $f = "$Drive\try-doc.txt"
     [W32]::Close([W32]::Open($f, $rw -bor [W32]::DELETE, 0, [W32]::CREATE_NEW, [W32]::NORMAL -bor [W32]::DELETE_ON_CLOSE))
     $h = [W32]::Open($f, $rw, 1, [W32]::CREATE_ALWAYS, [W32]::NORMAL)
-    [W32]::Write($h, 'saved after delete-on-close')
+    [W32]::Put($h, 'saved after delete-on-close')
     [W32]::Close($h)
     Reads 'try-doc.txt' 'saved after delete-on-close'
   }
@@ -207,7 +209,7 @@ try {
   }
   Step 'an existing file changed in place (Notepad, Ctrl+S)' {
     $h = [W32]::Open("$Drive\copied.txt", $rw, 1, [W32]::CREATE_ALWAYS, [W32]::NORMAL)
-    [W32]::Write($h, 'changed')
+    [W32]::Put($h, 'changed')
     [W32]::Close($h)
     Reads 'copied.txt' 'changed'
   }
@@ -216,10 +218,10 @@ try {
     [IO.File]::WriteAllText($d, 'version 1')
     foreach ($v in 2, 3) {
       $h = [W32]::Open($n, $rw, 0, [W32]::CREATE_NEW, [W32]::NORMAL)
-      [W32]::Write($h, "version $v"); [W32]::Close($h)
+      [W32]::Put($h, "version $v"); [W32]::Close($h)
       [W32]::Move($d, $o, 0)
       [W32]::Move($n, $d, 0)
-      [W32]::Delete($o)
+      [W32]::Remove($o)
     }
     Reads 'report.docx' 'version 3'
   }
@@ -234,16 +236,16 @@ try {
     $d = "$Drive\rep.txt"; $n = "$Drive\rep.new"; $b = "$Drive\rep.bak"
     [IO.File]::WriteAllText($d, 'one')
     foreach ($v in 'two', 'three') {
-      [IO.File]::WriteAllText($n, $v); [W32]::Replace($d, $n, $b); [W32]::Delete($b)
+      [IO.File]::WriteAllText($n, $v); [W32]::Replace($d, $n, $b); [W32]::Remove($b)
     }
     Reads 'rep.txt' 'three'
   }
   Step 'a file renamed while a program still has it open, written again, closed, a new file at the old name' -Info {
     $a = "$Drive\open-a.txt"; $b = "$Drive\open-b.txt"
     $h = [W32]::Open($a, $rw, 7, [W32]::CREATE_NEW, [W32]::NORMAL)
-    [W32]::Write($h, 'first '); [W32]::Flush($h)
+    [W32]::Put($h, 'first '); [W32]::Flush($h)
     [W32]::Move($a, $b, 0)
-    [W32]::Write($h, 'second'); [W32]::Close($h)
+    [W32]::Put($h, 'second'); [W32]::Close($h)
     [IO.File]::WriteAllText($a, 'new at the old name')
     "$(Reads 'open-b.txt' 'first second'); $(Reads 'open-a.txt' 'new at the old name')"
   }

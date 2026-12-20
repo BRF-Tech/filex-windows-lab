@@ -28,9 +28,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-11-arm, windows-latest]
+        # Not windows-latest: Server has no WebClient until the WebDAV Redirector
+        # feature is installed, and that asks for a restart.
+        os: [windows-11-arm]
         server: [release, patched]
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: lab
