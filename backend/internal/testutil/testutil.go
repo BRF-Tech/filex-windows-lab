@@ -38,6 +38,7 @@ import (
 	"github.com/brf-tech/filex/backend/internal/identitystore"
 	"github.com/brf-tech/filex/backend/internal/model"
 	"github.com/brf-tech/filex/backend/internal/quotastore"
+	"github.com/brf-tech/filex/backend/internal/sealstore"
 	"github.com/brf-tech/filex/backend/internal/secretbox"
 	"github.com/brf-tech/filex/backend/internal/share"
 	"github.com/brf-tech/filex/backend/internal/storage"
@@ -154,12 +155,15 @@ func NewTestServerCfg(t *testing.T, mutate func(*config.Config)) (*httptest.Serv
 func NewTestServerWith(t *testing.T, cfgMutate func(*config.Config), depsMutate func(*api.Deps)) (*httptest.Server, *http.Client, db.Store) {
 	t.Helper()
 
-	_, raw := NewTestDB(t)
+	rawDB, raw := NewTestDB(t)
 	// Mirror internal/server.New: handlers see the QUOTA-ACCOUNTING store, so
 	// a handler test exercises the same node-write behaviour the running
 	// product has (owner stamped, usage_bytes moved). A harness that quietly
 	// differs from production is how a suite goes green over a broken feature.
-	accounting := quotastore.New(raw)
+	// The secrets-at-rest store innermost, as internal/server.New wraps it;
+	// its key is the configuration's, given once the configuration is read.
+	sealed := sealstore.New(raw, nil)
+	accounting := quotastore.New(sealed)
 	// …and the IDENTITY wrapper too, for the same reason: a fixture that
 	// creates accounts nobody named would let a dual-side-login test pass
 	// against a store production does not have (migration 00025).
@@ -240,6 +244,7 @@ func NewTestServerWith(t *testing.T, cfgMutate func(*config.Config), depsMutate 
 	if err != nil {
 		t.Fatalf("testutil: secret box: %v", err)
 	}
+	sealed.UseBox(box)
 	live, err := authsetup.New(context.Background(), authsetup.Options{
 		Store: store, Box: box, MultiTenant: cfg.MultiTenant,
 		RecoveryLogin: cfg.Auth.RecoveryLogin, PublicURL: cfg.PublicURL,
@@ -264,7 +269,8 @@ func NewTestServerWith(t *testing.T, cfgMutate func(*config.Config), depsMutate 
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)
 	servers.Store(srv.URL, store)
-	t.Cleanup(func() { servers.Delete(srv.URL) })
+	sqlDBs.Store(srv.URL, rawDB)
+	t.Cleanup(func() { servers.Delete(srv.URL); sqlDBs.Delete(srv.URL) })
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -327,6 +333,23 @@ func LoginAs(t *testing.T, srv *httptest.Server, client *http.Client, email, pas
 // servers maps a test server's URL to its store, so LoginAs can find an
 // account's realm.
 var servers sync.Map
+
+// sqlDBs maps a test server's URL to the database under its store (SQLDB).
+var sqlDBs sync.Map
+
+// SQLDB is the database a server this package built keeps its store in, for
+// a test that writes to a table no store method writes (the file activity
+// log's recorder, internal/activity). nil for any other server.
+func SQLDB(srv *httptest.Server) *sql.DB {
+	if srv == nil {
+		return nil
+	}
+	v, ok := sqlDBs.Load(srv.URL)
+	if !ok {
+		return nil
+	}
+	return v.(*sql.DB)
+}
 
 // accountRealm is the realm of the tenant the account named by identifier
 // belongs to, "" for the platform's own (or an unknown server or account).

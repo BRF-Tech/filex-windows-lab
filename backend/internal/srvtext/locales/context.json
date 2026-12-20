@@ -1,6 +1,7 @@
 {
   "about": "Context for translators - not read by the server. `groups`: where the keys under a prefix appear (the longest matching prefix wins). `keys`: a note for one key. `vars`: what each {placeholder} holds; `key_vars` overrides it for one key. scripts/lib/i18n-catalogue.mjs merges this into filex-catalogue-context.json, and web/tests/i18n/langPackCatalogue.test.ts fails when a server key has no group or a placeholder no description.",
   "groups": {
+    "server.doctor.": "Short results shown in the Diagnostics page of the admin panel and by the filex doctor command. A check can name a setting, app or storage separately. Staging is the temporary space for uploads. The feed is the source of release updates.",
     "server.mcp_oauth.": "The page filex shows in the browser when an AI app (an MCP client such as Claude or an editor) asks, with OAuth, to use a person's files: the consent page (title, asks, self_named, can, the list of scope.* lines, return, the two buttons allow/deny, revoke) and the page that says why the request cannot go on (error_title and one error.*). \"API keys\" is the name of the explorer's panel where the person's keys and these connections are listed; keep the word the interface uses there.",
     "server.route.": "The page a visitor sees at an app's public address (a short link) when there is nothing to send them to: the link is not available, they tried too often, or the app is busy; and the button on an app's preview page (go).",
     "server.assistant.": "The AI assistant built into the explorer (Admin, Settings, AI assistant): the names of the actions it takes for a person (tool.*), each step's status, the question on the card that asks the person to approve an action that cannot be undone (confirm.*) and why it asks (why.*), the lines between the turns of a conversation (note.*), and the connection test on the settings page (test.*).",
@@ -103,6 +104,9 @@
     "server.audit.": "Admin panel → Audit log, and the dashboard's Recent activity: the words a row is said in - what happened (its action) and what it happened to (its target).",
     "server.audit.resource.": "Audit log: the kind of thing an action changed, a short noun with a capital letter (User, Storage, Share), used as {resource} in server.audit.phrase (“User: deleted”) and as the thing's kind where server.audit.target.* has no word of its own. A word ending in “(AI)” is the same thing changed by an AI agent.",
     "server.audit.verb.": "Audit log: what was done to the thing, a short lower-case past participle or noun phrase (deleted, password reset), used as {verb} in server.audit.phrase (“User: deleted”).",
+    "server.activity.action.": "File activity page (admin panel): what was done to a file or folder, a short lower-case past participle (created, moved to trash, downloaded), shown in the Action column and its filter.",
+    "server.activity.protocol.": "File activity page (admin panel): the way the operation reached the server, shown in the Protocol column and its filter. Protocol names (WebDAV, S3, SFTP, FTPS, NFS, MCP) stay as they are; the others are short nouns (API key, Share link, App, System).",
+    "server.activity.result.": "File activity page (admin panel): whether the operation succeeded, one word in the Result column and its filter.",
     "server.audit.target.": "Audit log: the kind of thing a row is about, a short noun with a capital letter (User, File), used as {kind} in server.audit.target_named (“User “ada@example.com””) and server.audit.target_numbered (“Share #12”).",
     "server.update.policy_is": "Admin panel → Updates: the badge that names the saved update policy.",
     "server.update.behavior.": "Admin panel → Updates: the badge that says what filex really does on this install, shown instead of the policy's name when the saved policy cannot take effect here (update checks off, a container, a package manager). Two or three words.",
@@ -162,7 +166,8 @@
     "server.error.extras_catalog": "Admin panel → an app's page → Dictionaries: the list of dictionaries the app's release publishes, or one of its files, could not be downloaded or is not the one the app pins, so nothing was installed.",
     "server.audit.verb.share_links": "An audit row: an administrator turned an app's \"Run on share links\" on or off (whether its viewer opens shared files on a share link's page). Follows the app's name: \"App: running on share links switched\".",
     "server.audit.verb.extra_add": "An audit row: an administrator added a file (a dictionary) that an app's interface reads. Follows the app's name: \"App: file added for its interface\".",
-    "server.audit.verb.extra_remove": "An audit row: an administrator removed such a file."
+    "server.audit.verb.extra_remove": "An audit row: an administrator removed such a file.",
+    "server.audit.verb.run": "An audit row: an administrator ran the checks on the Diagnostics page. The past participle, not a command to run: \"Diagnostics: run\"."
   },
   "vars": {
     "target": "the file, folder, link or item an action of the AI assistant acts on, as storage://folder/file (or the link's token, the item's number)",
@@ -240,6 +245,7 @@
     "min": "the smallest number allowed"
   },
   "key_vars": {
+    "server.error.external_secret_env_managed": {"env": "the name of an environment variable, e.g. FILEX_ONLYOFFICE_JWT: keep it as it is"},
     "server.public_address.not_url": {"entry": "what the administrator typed as the public address, e.g. files.example.com"},
     "server.public_address.host": {"entry": "the server-name part of the address typed, e.g. files example.com"},
     "server.public_address.path_root": {"path": "the path the address typed ends with, e.g. /files"},

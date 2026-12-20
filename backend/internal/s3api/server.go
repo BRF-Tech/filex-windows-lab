@@ -2,11 +2,14 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/brf-tech/filex/backend/internal/acl"
+	"github.com/brf-tech/filex/backend/internal/activity"
 	"github.com/brf-tech/filex/backend/internal/auth"
+	"github.com/brf-tech/filex/backend/internal/clientip"
 	"github.com/brf-tech/filex/backend/internal/db"
 	"github.com/brf-tech/filex/backend/internal/e2epolicy"
 	"github.com/brf-tech/filex/backend/internal/filebody"
@@ -126,9 +129,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = withRequestID(r)
+	// The file activity log's source for what this request does.
+	r = r.WithContext(activity.WithSource(r.Context(), activity.Source{
+		IP: clientip.FromRequest(r), Protocol: activity.ProtocolS3,
+	}))
 
 	principal, err := h.auth.Authenticate(r)
 	if err != nil {
+		// An unsigned request may read an object from a storage with
+		// public_access=read. A request that carried signing material but
+		// failed verification never falls back to anonymous access.
+		if errors.Is(err, ErrNoCredentials) && unsignedRequest(r) {
+			h.servePublic(w, r)
+			return
+		}
 		code, status := ErrorCode(err)
 		if status >= http.StatusInternalServerError {
 			// The sign-in itself failed (its store did not answer): not a
@@ -146,6 +160,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the other (see internal/protocolauth).
 	ctx := principal.WithContext(r.Context())
 	ctx = WithPrincipal(ctx, principal)
+	switch {
+	case principal.AccessKey != nil:
+		ctx = activity.WithSource(ctx, activity.Source{Credential: "s3:" + principal.AccessKey.AccessKeyID})
+	case principal.Token != nil:
+		ctx = activity.WithSource(ctx, activity.Source{Credential: "token:" + principal.Token.Label})
+	}
 	r = r.WithContext(ctx)
 
 	tgt, err := h.parseTarget(r)

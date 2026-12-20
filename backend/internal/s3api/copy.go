@@ -213,7 +213,7 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, p *protocol
 	if u := auth.UserFrom(ctx); u != nil && h.cfg.Quota != nil {
 		// A copy is a second physical object: it costs quota even though the
 		// caller uploaded nothing.
-		if err := h.cfg.Quota.CheckFile(ctx, u.ID, stat.Size, stat.Size); err != nil {
+		if err := h.cfg.Quota.CheckFileOn(ctx, u.ID, dstSt.ID, stat.Size, stat.Size); err != nil {
 			WriteError(w, r, http.StatusRequestEntityTooLarge, "EntityTooLarge", err.Error())
 			return
 		}
@@ -303,7 +303,7 @@ func (h *Handler) performCopy(ctx context.Context, srcSt, dstSt *model.Storage, 
 	defer body.Close()
 
 	digest := newMD5()
-	if err := writer.Write(ctx, dstKey, io.TeeReader(body, digest), stat.Size); err != nil {
+	if err := storage.WriteWithMime(ctx, writer, dstKey, io.TeeReader(body, digest), stat.Size, stat.Mime); err != nil {
 		return "", err
 	}
 	return hexOf(digest), nil

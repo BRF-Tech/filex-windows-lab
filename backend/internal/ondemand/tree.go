@@ -21,6 +21,17 @@ var Settle = 3 * time.Second
 // now is the clock; tests move it.
 var now = time.Now
 
+// writtenAMomentAgo reports whether a file last modified at mod is left for
+// a later pass: changed less than Settle before the clock. A modification
+// time ahead of the clock (a file from a machine or a camera whose clock runs
+// ahead, an archive that kept a later date) is not a moment ago, and waiting
+// for it would hold the file until the clock passes that date: it is
+// uploaded at once (task #466).
+func writtenAMomentAgo(mod time.Time) bool {
+	d := now().Sub(mod)
+	return d >= 0 && d < Settle
+}
+
 // local is what a directory entry is to the platform.
 type local struct {
 	path string
@@ -212,7 +223,7 @@ func (p *Provider) refreshDir(ctx context.Context, dir string) error {
 		}
 		p.goneOnServer(ctx, lc)
 	}
-	for _, ph := range p.placeholders(dir, &Listing{Entries: fresh, ReadOnly: l.ReadOnly}, taken) {
+	for _, ph := range p.placeholders(dir, remote, &Listing{Entries: fresh, ReadOnly: l.ReadOnly}, taken) {
 		if err := p.P.CreatePlaceholder(dir, ph); err != nil {
 			p.report(Event{Code: "ondemand.create_failed", Path: filepath.Join(dir, ph.Name), Params: map[string]any{"error": err.Error()}})
 			continue
@@ -332,7 +343,7 @@ func (p *Provider) scanOne(ctx context.Context, lc local, pinned bool) {
 	case !lc.st.Placeholder && lc.info.IsDir():
 		p.uploadFolder(ctx, lc)
 	case !lc.st.Placeholder:
-		if now().Sub(lc.info.ModTime()) < Settle {
+		if writtenAMomentAgo(lc.info.ModTime()) {
 			p.markUnsettled()
 			return
 		}
@@ -346,7 +357,7 @@ func (p *Provider) scanOne(ctx context.Context, lc local, pinned bool) {
 			}
 		}
 	case !lc.st.InSync && lc.st.OnDisk > 0:
-		if now().Sub(lc.info.ModTime()) < Settle {
+		if writtenAMomentAgo(lc.info.ModTime()) {
 			p.markUnsettled()
 			return
 		}
@@ -547,15 +558,8 @@ func (p *Provider) keepBoth(ctx context.Context, lc local, wasPlaceholder bool) 
 	p.markChanged(filepath.Dir(lc.path))
 }
 
-// conflictName is `<stem> (conflict <date> <time>)<ext>`.
-func conflictName(name string, t time.Time) string {
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	if stem == "" {
-		stem, ext = name, ""
-	}
-	return fmt.Sprintf("%s (conflict %s)%s", stem, t.Format("2006-01-02 15.04"), ext)
-}
+// conflictName is `<stem> (conflict <date> <time>)<ext>` (localname.Conflict).
+func conflictName(name string, t time.Time) string { return localname.Conflict(name, t, 1) }
 
 // Populate lists a folder Windows has not listed yet and marks it listed
 // (what "Always keep on this device" on such a folder needs: its files
@@ -590,7 +594,7 @@ func (p *Provider) Populate(ctx context.Context, dir string) error {
 	for _, lc := range locals {
 		taken[localname.Key(lc.name, p.goos())] = true
 	}
-	for _, ph := range p.placeholders(dir, l, taken) {
+	for _, ph := range p.placeholders(dir, remote, l, taken) {
 		if err := p.P.CreatePlaceholder(dir, ph); err != nil {
 			return fmt.Errorf("ondemand: %s: %w", filepath.Join(dir, ph.Name), err)
 		}

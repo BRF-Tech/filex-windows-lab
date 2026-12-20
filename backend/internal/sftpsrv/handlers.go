@@ -447,7 +447,7 @@ func (f *fs) mkdir(r *sftp.Request) error {
 	if err := mk.Mkdir(f.ctx, t.Rel); err != nil {
 		return mapStorageErr(err)
 	}
-	f.srv.syncer.Mkdir(f.ctx, t.Storage, t.Rel)
+	f.srv.syncer.FolderMade(f.ctx, t.Storage, t.Rel)
 	return nil
 }
 
@@ -665,6 +665,8 @@ func mapStorageErr(err error) error {
 		return refusal{msg: tooLargeMsg}
 	case errors.Is(err, quota.ErrFileTooLarge):
 		return refusal{msg: overUploadLimitMsg}
+	case errors.Is(err, quota.ErrTenantQuotaExceeded):
+		return refusal{msg: "tenant storage quota exceeded"}
 	case errors.Is(err, quota.ErrQuotaExceeded):
 		return refusal{msg: quotaMsg}
 	case errors.Is(err, leafname.ErrRefused):

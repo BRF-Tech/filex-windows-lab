@@ -22,12 +22,17 @@ type passRec struct {
 
 // fakeStream plays the server's change stream: it reports "connected" at once
 // (as a healthy server does) and records the roots it was asked to watch.
+// Its callbacks come in cliclient.ChangeStream's order: the state, then
+// OnConnected (sync.go wires that to streamConnected).
 type fakeStream struct {
 	mu    sync.Mutex
 	roots []string
 	loop  *liveLoop
 	// onRun, when set, is told the stream was started.
 	onRun func()
+	// gap, when set, is how long the "connected" state comes before
+	// OnConnected: a loaded machine's scheduler between the two.
+	gap time.Duration
 }
 
 func (f *fakeStream) SetRoots(r []string) {
@@ -41,7 +46,14 @@ func (f *fakeStream) Run(ctx context.Context) {
 		f.onRun()
 	}
 	f.loop.streamState(cliclient.StreamLive, "watching")
-	f.loop.noteAll()
+	if f.gap > 0 {
+		select {
+		case <-time.After(f.gap):
+		case <-ctx.Done():
+			return
+		}
+	}
+	f.loop.streamConnected()
 	<-ctx.Done()
 }
 
@@ -69,10 +81,16 @@ func newLoopRig(t *testing.T, pairs []filesync.Pair, interval time.Duration) *lo
 			return append([]filesync.Pair(nil), r.pairs...), nil
 		},
 		runPass: func(_ context.Context, p filesync.Pair, dirs []string) (filesync.Result, error) {
-			r.passes <- passRec{pair: p.ID, dirs: dirs, at: time.Now()}
+			// ⚠ Whether the pass races is read BEFORE the test can see the
+			// pass: a test that takes it (next) and then sets raced must not
+			// race the pass it already took. Read after the send, a loaded
+			// machine (-race on CI) let the startup's pass read the new
+			// raced, and its follow-up full pass swallowed the next change
+			// (TestLiveRacedPassIsFollowedUpButNotForever, 0.69.0's gate).
 			r.mu.Lock()
 			f := r.raced
 			r.mu.Unlock()
+			r.passes <- passRec{pair: p.ID, dirs: dirs, at: time.Now()}
 			var res filesync.Result
 			if f(p) {
 				res.Raced = []string{"download x: changed on this computer while it was being synced"}
@@ -147,6 +165,21 @@ func TestLiveStartupIsOneFullPass(t *testing.T) {
 	if !strings.Contains(r.out.String(), "live: connected") {
 		t.Fatalf("the state line the desktop parses is missing: %q", r.out.String())
 	}
+}
+
+// The same with time between the "connected" state and OnConnected, as on a
+// loaded machine: the startup waits for what the stream asks for, and it is
+// still one pass. Before, the state alone let the startup go, and the
+// request that followed was a second full pass (task #478: "unexpected
+// pass" on a pull request's CI run).
+func TestLiveStartupWaitsForTheStreamsRequest(t *testing.T) {
+	r := newLoopRig(t, []filesync.Pair{folderPair}, time.Hour)
+	r.loop.stream.(*fakeStream).gap = 200 * time.Millisecond
+	r.start()
+	if p := r.next(2 * time.Second); p.dirs != nil {
+		t.Fatalf("startup must be a full pass: %+v", p)
+	}
+	r.none(400 * time.Millisecond)
 }
 
 // A server announcement → a pass of exactly that folder, after the short

@@ -208,6 +208,12 @@ func (h *Capabilities) Get(w http.ResponseWriter, r *http.Request) {
 	// true here; an explorer talking to an older server finds it absent and
 	// keeps the manager's preview URL, which that server still answers.
 	merged["pdf_preview"] = true
+	// A key ends itself (DELETE /api/auth/token, tokens_self.go RevokeSelf):
+	// the desktop and phone apps' "Sign out" takes the key off the server
+	// too (task #454). Always true here; an app talking to an older server
+	// finds it absent, forgets the key on the device only and says where it
+	// is still listed.
+	merged["token_self_revoke"] = true
 
 	// Per-tenant branding: identify only the tenant this host belongs to.
 	if h.MultiTenant && h.Store != nil {
@@ -390,6 +396,24 @@ func (h *Capabilities) Get(w http.ResponseWriter, r *http.Request) {
 	// the file directly (action=newfile), as it always did.
 	if h.Store != nil && draftsFor(r) {
 		merged["drafts"] = map[string]any{"limit": drafts.Limit(r.Context(), h.Store)}
+	}
+
+	// Saved searches (#224) are the person's own, kept on their account, and
+	// /api/files/saved-searches refuses everybody else by the same rule
+	// (draftsFor). Said for every caller, true or false: an explorer told
+	// false (an app token, a caller confined to a folder, nobody signed in)
+	// never asks that endpoint and keeps the browser's own list, as it did
+	// before the account kept one. An older server says nothing, which the
+	// explorer reads as false.
+	merged["saved_searches"] = h.Store != nil && draftsFor(r)
+
+	// Dragging a folder or several rows out of a browser (#235) takes one
+	// short-lived ZIP link (archive_drag.go). `max_paths` is the most rows one
+	// link may name; above it the server answers 413, so the explorer does not
+	// ask. Absent for nobody signed in (the link is minted for a session) and
+	// on a server from before the drag ZIP: the explorer then asks for none.
+	if !anonymousCaller(r) {
+		merged["drag_zip"] = map[string]any{"max_paths": archiveMaxMembers}
 	}
 
 	// The address a client PROGRAM should be pointed at — the WebDAV URL, the

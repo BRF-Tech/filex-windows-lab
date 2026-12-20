@@ -3,6 +3,8 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,11 +122,11 @@ func (h *Manager) AttachOps(o *ops.Service) { h.Ops = o }
 // permission rules (quota.CheckFile); size is what the write adds. A batch
 // passes its total as size and 0 as fileSize, having checked each file with
 // checkFileSize first.
-func (h *Manager) checkQuota(ctx context.Context, fileSize, size int64) error {
+func (h *Manager) checkQuota(ctx context.Context, storageID, fileSize, size int64) error {
 	if h.Quota == nil || size <= 0 {
 		return nil
 	}
-	if err := h.Quota.CheckFile(ctx, quotastore.OwnerFrom(ctx), fileSize, size); err != nil {
+	if err := h.Quota.CheckFileOn(ctx, quotastore.OwnerFrom(ctx), storageID, fileSize, size); err != nil {
 		if errors.Is(err, quota.ErrQuotaExceeded) {
 			metrics.GuardRefusals.WithLabelValues(metrics.GuardQuota).Inc()
 		}
@@ -630,6 +632,20 @@ func (h *Manager) ServeLinkedFile(w http.ResponseWriter, r *http.Request, s *mod
 	h.streamBody(w, r, s, rel, bodyMode{attachment: true, linked: true})
 }
 
+// transferHeader is on a read whose bytes come out of filex's staging area,
+// because the upload they arrived in is still on its way to the storage. Its
+// value names that upload. The file gets the storage's own date when it
+// arrives, so a client that keeps parts of it (`filex mount`, GitHub #195)
+// would otherwise take the same bytes for a new version in the middle of
+// reading them.
+const transferHeader = "X-Filex-Transfer"
+
+// transferMark names an upload to a reader without handing out its id.
+func transferMark(uploadID string) string {
+	sum := sha256.Sum256([]byte(uploadID))
+	return hex.EncodeToString(sum[:8])
+}
+
 func (h *Manager) streamBody(w http.ResponseWriter, r *http.Request, s *model.Storage, rel string, mode bodyMode) {
 	asAttachment := mode.attachment
 	if h.StorageResolver == nil {
@@ -717,6 +733,12 @@ func (h *Manager) streamBody(w http.ResponseWriter, r *http.Request, s *model.St
 			return
 		}
 	}
+	// A download is a row of the file activity log; a preview is not.
+	if asAttachment {
+		var done func()
+		w, done = trackDownload(w, r, s.ID, rel, func() int64 { return stat.Size })
+		defer done()
+	}
 
 	// MIME — extension lookup wins so svg/md/csv/html render the right
 	// way in the browser (DB cached + driver-reported mime is often
@@ -751,6 +773,23 @@ func (h *Manager) streamBody(w http.ResponseWriter, r *http.Request, s *model.St
 	} else {
 		w.Header().Set("Cache-Control", "private, max-age=60")
 	}
+	// GitHub #190: the file these bytes are, in the form save-text's
+	// precondition takes (`expect`) - the header an app's read answers with
+	// too (uiVersionHeader). The text editor sends it back with its first
+	// save, so a file changed since it was read is refused instead of being
+	// written over with the older text. Said only with the bytes (never on a
+	// refusal below), and not on a shared link: nobody saves through one.
+	version := func() {
+		if mode.linked {
+			return
+		}
+		if !stat.Mtime.IsZero() {
+			w.Header().Set(uiVersionHeader, expectOf(stat.Size, stat.Mtime))
+		}
+		if src.Staged {
+			w.Header().Set(transferHeader, transferMark(src.UploadID))
+		}
+	}
 
 	// Ranged path — the driver can start a transfer at an offset, so
 	// http.ServeContent gets a real seeker and answers 206 /
@@ -776,6 +815,7 @@ func (h *Manager) streamBody(w http.ResponseWriter, r *http.Request, s *model.St
 			}
 			seek.Adopt(rc)
 		}
+		version()
 		http.ServeContent(w, r, path.Base(rel), stat.Mtime, seek)
 		return
 	}
@@ -789,6 +829,7 @@ func (h *Manager) streamBody(w http.ResponseWriter, r *http.Request, s *model.St
 		return
 	}
 	defer rc.Close()
+	version()
 	w.Header().Set("Accept-Ranges", "none")
 	if stat.Size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(stat.Size, 10))
@@ -1727,6 +1768,11 @@ func (h *Manager) Read(w http.ResponseWriter, r *http.Request) {
 	if nodeSize > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(nodeSize, 10))
 	}
+	if disposition == "attachment" {
+		var done func()
+		w, done = trackDownload(w, r, storageID, aclRel, func() int64 { return nodeSize })
+		defer done()
+	}
 	if _, err := io.Copy(w, rc); err != nil {
 		// Headers are already flushed; nothing to do but log.
 		return
@@ -1912,6 +1958,9 @@ func projectFileNodes(adapter string, nodes []*model.Node, dirsOnly bool, set *a
 		// it does not just vanish, and flagged, so the explorer can say why
 		// nothing works on it (packages/core lib/unavailable).
 		unavailableFields(entry, n)
+		if n.SHA256 != "" {
+			entry["sha256"] = n.SHA256
+		}
 		if n.Etag != "" {
 			entry["etag"] = n.Etag
 		}

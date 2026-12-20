@@ -25,9 +25,22 @@ And the desktop app on Windows:
   `windows-latest` (x64) and `windows-11-arm`, with both answers to the
   unkeep question. It checks filex out from its public repository at the
   ref it is given (`gh workflow run keep.yml -f ref=v1.2.3`), so nothing of
-  filex is copied here for it.
+  filex is copied here for it. This is where keep-e2e first ran on Windows;
+  filex's own `ci.yml` now runs the same `keep.ps1` on both runners on
+  every push, and the release waits for it there, so a run here is for
+  trying a ref by hand.
 - `keep.ps1`: starts the server, makes its storage (`keep-storage.mjs`),
   runs keep-e2e and writes how many checks passed to the job's summary.
+
+And `filex mount`, the server as a drive letter:
+
+- `.github/workflows/mount.yml`: two mounts of one server on `windows-latest`
+  (x64) and `windows-11-arm` with [WinFsp](https://winfsp.dev), and on Linux
+  with the kernel's FUSE - filex's own tests of `backend/internal/mountfs`,
+  where a missing driver is a failure.
+- `mount.ps1`: the program itself, two drive letters, used by PowerShell, cmd,
+  robocopy and .NET: what one drive saves is what the other one opens, and two
+  edits at once keep both.
 
 The workflows use no secrets: every server, account and password is made up
 for the job. The code is assembled from filex's own tree; changes are made

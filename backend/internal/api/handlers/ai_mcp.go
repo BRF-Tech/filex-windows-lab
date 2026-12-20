@@ -15,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/brf-tech/filex/backend/internal/acl"
+	"github.com/brf-tech/filex/backend/internal/activity"
 	"github.com/brf-tech/filex/backend/internal/apierr"
 	"github.com/brf-tech/filex/backend/internal/auth"
 	"github.com/brf-tech/filex/backend/internal/clientip"
@@ -141,6 +142,8 @@ func NewAIMCP(store db.Store, resolver func(int64) (storage.Driver, error), admi
 // address like every other door's (mcpAuditWrite, AIAdmin.auditInvoke).
 func (h *AIMCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := clientip.WithIP(r.Context(), clientip.FromRequest(r))
+	// The file activity log says "mcp" for what a tool call does.
+	ctx = activity.WithSource(ctx, activity.Source{Protocol: activity.ProtocolMCP})
 	// …and the origin a door tool's handler reads (the host a link is minted
 	// on, the language a job's label is in): ai_doors.go withDoorOrigin.
 	r = r.WithContext(withDoorOrigin(ctx, r))
@@ -501,7 +504,7 @@ func registerFilexTools(srv *mcp.Server, ops *aiOps, idx *search.Index) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "file_info",
-		Description: "Get metadata (size, mime, type, modified time) for a single file or folder, including encrypted / e2e_root as file_list reports them.",
+		Description: "Get metadata (size, mime, type, modified time, SHA-256 when known) for a single file or folder, including encrypted / e2e_root as file_list reports them.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpPathIn) (*mcp.CallToolResult, mcpEntryOut, error) {
 		e, err := ops.Info(ctx, in.Path)
 		if err != nil {

@@ -37,6 +37,7 @@ import (
 	"golang.org/x/net/webdav"
 
 	"github.com/brf-tech/filex/backend/internal/acl"
+	"github.com/brf-tech/filex/backend/internal/activity"
 	"github.com/brf-tech/filex/backend/internal/auth"
 	"github.com/brf-tech/filex/backend/internal/auth/drivers/apitoken"
 	"github.com/brf-tech/filex/backend/internal/basepath"
@@ -45,6 +46,7 @@ import (
 	"github.com/brf-tech/filex/backend/internal/db"
 	"github.com/brf-tech/filex/backend/internal/e2epolicy"
 	"github.com/brf-tech/filex/backend/internal/filebody"
+	"github.com/brf-tech/filex/backend/internal/httpx"
 	"github.com/brf-tech/filex/backend/internal/leafname"
 	"github.com/brf-tech/filex/backend/internal/loginguard"
 	"github.com/brf-tech/filex/backend/internal/model"
@@ -218,6 +220,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 2026-08-05). Both halves come from protocolauth now, so a protocol
 	// cannot attach one and forget the other.
 	r = r.WithContext(p.WithContext(r.Context()))
+	// The file activity log's source for what this request does, and - for a
+	// GET of the whole file - the mark that the file it opens is a download
+	// (readFile.Close). A ranged GET is a player or a resumed transfer asking
+	// for a piece: not a download of its own.
+	r = r.WithContext(activity.WithSource(r.Context(), activity.Source{
+		IP: clientip.FromRequest(r), Protocol: activity.ProtocolWebDAV, Credential: davCredential(p),
+	}))
+	if r.Method == http.MethodGet {
+		if rg := strings.TrimSpace(r.Header.Get("Range")); rg == "" || rg == "bytes=0-" {
+			r = r.WithContext(context.WithValue(r.Context(), downloadKey{}, true))
+		}
+	}
 
 	if status, msg := h.preGate(r, p); status != 0 {
 		http.Error(w, msg, status)
@@ -253,7 +267,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 	}
-	dh.ServeHTTP(&refusalWriter{ResponseWriter: w, note: note}, r)
+	dh.ServeHTTP(&refusalWriter{ResponseWriter: servedFile(w, r), note: note}, r)
+}
+
+// servedFile is the writer a request's answer goes through. A GET or a HEAD
+// of a file is answered with the file's bytes, and the library picks their
+// Content-Type itself (http.ServeContent: the name's extension, else the
+// first bytes): a /dav address opened in a browser is a page of filex's
+// origin, so that answer carries the headers every file body filex serves
+// carries, and an active kind (HTML, SVG, XML) renders as an inert document
+// (httpx.ProtectServedResponse). The type the library chose is kept, so a
+// WebDAV client sees what it always saw. Every other method answers with
+// the library's own XML or with nothing, and passes through.
+func servedFile(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return httpx.ProtectServedResponse(w)
+	}
+	return w
 }
 
 // ───────────────────────────── authentication ─────────────────────────────
@@ -435,7 +465,10 @@ func (h *Handler) preGate(r *http.Request, p *principal) (int, string) {
 	// A PUT with no Content-Length still gets caught at Close; see writeFile.
 	if r.Method == http.MethodPut && r.ContentLength > 0 && h.cfg.Quota != nil {
 		if u := auth.UserFrom(ctx); u != nil {
-			if err := h.cfg.Quota.CheckFile(ctx, u.ID, r.ContentLength, r.ContentLength); err != nil {
+			if err := h.cfg.Quota.CheckFileOn(ctx, u.ID, st.ID, r.ContentLength, r.ContentLength); err != nil {
+				if errors.Is(err, quota.ErrTenantQuotaExceeded) {
+					return http.StatusInsufficientStorage, "tenant storage quota exceeded"
+				}
 				return http.StatusInsufficientStorage, "quota exceeded"
 			}
 		}

@@ -24,6 +24,7 @@ import (
 	"github.com/brf-tech/filex/backend/internal/loginguard"
 	"github.com/brf-tech/filex/backend/internal/model"
 	"github.com/brf-tech/filex/backend/internal/returnto"
+	"github.com/brf-tech/filex/backend/internal/sealstore"
 	"github.com/brf-tech/filex/backend/internal/srvtext"
 	"github.com/brf-tech/filex/backend/internal/tenant"
 	"github.com/brf-tech/filex/backend/internal/tenanturl"
@@ -294,7 +295,7 @@ func (h *Auth) Login(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if !verifyTOTP(user.TOTPSecret, req.TOTP) {
+		if !verifyTOTP(sealstore.OpenTOTP(h.Store, user.TOTPSecret), req.TOTP) {
 			_ = h.Store.DeleteSession(r.Context(), token)
 			slog.Debug("login refused",
 				slog.String("reason", "invalid two-factor code"),
@@ -717,7 +718,16 @@ func (h *Auth) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		// the plain marker, byte for byte (auth/sso_refusal.go). The log keeps
 		// the whole error either way.
 		reason := auth.SSOReason(err)
-		slog.Warn("oidc callback failed", slog.String("err", err.Error()), slog.String("reason", reason))
+		if errors.Is(err, authoidc.ErrNeedsInteraction) {
+			// The identity provider needs the person (login_required and its
+			// kin): the answer a silent round gets on every visit of somebody
+			// signed out there, not a fault. Debug and no `err`, so the error
+			// tracker (internal/observability) is not told each time; the
+			// page's answer below is the same.
+			slog.Debug("oidc callback needs interaction", slog.String("answer", err.Error()), slog.String("reason", reason))
+		} else {
+			slog.Warn("oidc callback failed", slog.String("err", err.Error()), slog.String("reason", reason))
+		}
 		if failReturn(w, r, ret) {
 			return
 		}

@@ -350,8 +350,18 @@ func (h *Storages) Get(w http.ResponseWriter, r *http.Request) {
 		SyncSuggestion  string                     `json:"sync_suggestion,omitempty"`
 		Filesystem      *netfs.Info                `json:"filesystem,omitempty"`
 		OpenFirstSignIn []openDoor                 `json:"open_first_sign_in,omitempty"`
+		// CanSetPublicAccess: this caller may make the storage public or
+		// private (storages_public_access.go). The form shows the switch
+		// locked when false; the save is refused either way.
+		CanSetPublicAccess bool `json:"can_set_public_access"`
+		// CanSetPublicActiveContent: this caller may turn on
+		// `public_active_content`, the public storage's pages running on the
+		// S3 address (storages_public_access.go, task #506).
+		CanSetPublicActiveContent bool `json:"can_set_public_active_content"`
 	}
 	out := storageWithStats{Storage: storageShown(st), SyncSuggestion: suggestionOf(st), Filesystem: storageFS(st)}
+	out.CanSetPublicAccess = publicAccessRefusal(r.Context(), h.Store, st.ID) == ""
+	out.CanSetPublicActiveContent = canSetPublicActiveContent(r, out.CanSetPublicAccess)
 	if callerSeesInstance(r) {
 		out.OpenFirstSignIn = openToFirstSignIn(r.Context(), h.Store, h.AuthLive, []*model.Storage{st})[st.ID]
 	}
@@ -417,6 +427,24 @@ func (h *Storages) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	if st.Name == "" || st.Driver == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and driver required"})
+		return
+	}
+	if err := model.ValidatePublicAccess(st.PublicAccess); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// Born public: the same decision as turning it public later
+	// (storages_public_access.go).
+	if st.PublicAccess != model.PublicAccessPrivate && refusePublicAccessChange(w, r, h.Store, 0) {
+		return
+	}
+	// Its pages on the S3 address: only on a public storage, and turned on by
+	// the install's operator alone (storages_public_access.go, task #506).
+	if err := settlePublicActiveContent(&st); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if refusePublicActiveContent(w, r, false, publicActiveContentOn(&st)) {
 		return
 	}
 	// A mask with nothing stored behind it is not a password.
@@ -487,6 +515,12 @@ func (h *Storages) Create(w http.ResponseWriter, r *http.Request) {
 		h.ReplicaLinks.StorageLinkChanged(r.Context(), created.ID)
 	}
 	auth.SetAuditTarget(r.Context(), strconv.FormatInt(created.ID, 10), created.Name)
+	if created.PublicAccess != model.PublicAccessPrivate {
+		auditPublicAccess(r.Context(), created, model.PublicAccessPrivate)
+	}
+	if publicActiveContentOn(created) {
+		auditPublicActiveContent(r.Context(), created, false)
+	}
 	writeJSON(w, http.StatusOK, h.savedAnswer(r.Context(), created))
 }
 
@@ -525,6 +559,18 @@ func (h *Storages) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	cur.ID = id
 	cur.SortOrder = place
+	if err := model.ValidatePublicAccess(cur.PublicAccess); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// Public or private is the top administrator's to decide
+	// (storages_public_access.go). Asked only when the save changes it: the
+	// form sends the row back whole, and a tenant administrator saving the
+	// rest of a storage they may not publish is not refused for that.
+	publicChanged := cur.PublicAccess != before.PublicAccess
+	if publicChanged && refusePublicAccessChange(w, r, h.Store, id) {
+		return
+	}
 	// The form shows credentials masked and sends them back as shown: those
 	// are the stored ones - while they still go where they were saved.
 	kept, err := storage.KeepSecrets(cur.Driver, cur.ConfigJSON, before.Driver, before.ConfigJSON)
@@ -533,6 +579,18 @@ func (h *Storages) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cur.ConfigJSON = kept
+	// Its pages on the S3 address (storages_public_access.go, task #506):
+	// dropped from a storage that is not public; turning it on is the
+	// install's operator's, turning it off anybody's who may save the storage.
+	if err := settlePublicActiveContent(cur); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	activeBefore := publicActiveContentOn(&before)
+	activeChanged := activeBefore != publicActiveContentOn(cur)
+	if refusePublicActiveContent(w, r, activeBefore, publicActiveContentOn(cur)) {
+		return
+	}
 	if err := h.denyOnDemo(cur.Driver); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
@@ -575,6 +633,12 @@ func (h *Storages) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.applyLive(r.Context(), &before, cur)
+	if publicChanged {
+		auditPublicAccess(r.Context(), cur, before.PublicAccess)
+	}
+	if activeChanged {
+		auditPublicActiveContent(r.Context(), cur, activeBefore)
+	}
 	writeJSON(w, http.StatusOK, h.savedAnswer(r.Context(), cur))
 }
 
@@ -721,10 +785,14 @@ func (h *Storages) applyLive(ctx context.Context, before, st *model.Storage) {
 // resolver's driver were built from. The name, read-only, access control and
 // the mount path are read from the row where they are used, and none of them
 // changes what a scan walks. The replica pairing changes the driver but not
-// the scan: replicaPairingChanged.
+// the scan: replicaPairingChanged. Neither does `public_active_content`, which
+// lives in the config but only the S3 gateway reads, from the row, on every
+// request: turning it on or off must not cut a running scan off.
 func scanSettingsChanged(a, b *model.Storage) bool {
+	ac, _ := storage.WithoutPublicActiveContent(a.ConfigJSON)
+	bc, _ := storage.WithoutPublicActiveContent(b.ConfigJSON)
 	return a.Driver != b.Driver ||
-		!sameJSON(a.ConfigJSON, b.ConfigJSON) ||
+		!sameJSON(ac, bc) ||
 		a.SyncMode != b.SyncMode ||
 		a.SyncIntervalS != b.SyncIntervalS ||
 		a.Enabled != b.Enabled
