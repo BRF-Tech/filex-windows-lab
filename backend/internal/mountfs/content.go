@@ -602,6 +602,12 @@ func (h *File) Close(ctx context.Context) error {
 			delete(f.current, c.path)
 		}
 	}
+	// A delete that met this file open may still be marking it gone; nothing
+	// else reaches it from here on.
+	lost := last && c.dirty && !c.gone
+	if lost {
+		c.gone = true
+	}
 	c.mu.Unlock()
 	f.openMu.Unlock()
 	if !last {
@@ -611,11 +617,8 @@ func (h *File) Close(ctx context.Context) error {
 		f.blocks.drop(c.key)
 	}
 	if c.spool != nil {
-		if c.dirty && !c.gone {
+		if lost {
 			c.keep()
-			c.mu.Lock()
-			c.gone = true
-			c.mu.Unlock()
 		}
 		c.spool.discard()
 	}
