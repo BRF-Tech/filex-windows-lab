@@ -270,8 +270,25 @@ func (w *winFS) Statfs(p string, stat *fuse.Statfs_t) int {
 	return 0
 }
 
+// openFlags says flags in Go's numbers.
+//
+// ⚠⚠ WinFsp's are the C runtime's, and Go's on Windows are not: O_EXCL, which is
+// on every file that is made, is the number Go calls O_APPEND. Handed on as it
+// is, a copied file had its pieces put one after the other behind the size the
+// copy had set first, and arrived twice as long as it was.
+func openFlags(flags int) int {
+	out := flags & fuse.O_ACCMODE
+	if flags&fuse.O_APPEND != 0 {
+		out |= os.O_APPEND
+	}
+	if flags&fuse.O_TRUNC != 0 {
+		out |= os.O_TRUNC
+	}
+	return out
+}
+
 func (w *winFS) Open(p string, flags int) (int, uint64) {
-	h, err := w.fs.OpenFile(w.ctx(), p, flags)
+	h, err := w.fs.OpenFile(w.ctx(), p, openFlags(flags))
 	if err != nil {
 		return errc(err), ^uint64(0)
 	}
@@ -279,7 +296,7 @@ func (w *winFS) Open(p string, flags int) (int, uint64) {
 }
 
 func (w *winFS) Create(p string, flags int, _ uint32) (int, uint64) {
-	h, err := w.fs.CreateFile(w.ctx(), p, flags|os.O_RDWR)
+	h, err := w.fs.CreateFile(w.ctx(), p, openFlags(flags)|os.O_RDWR)
 	if err != nil {
 		return errc(err), ^uint64(0)
 	}

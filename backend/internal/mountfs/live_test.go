@@ -224,6 +224,34 @@ func TestLive_WritesAfterAFirstCloseAreSaved(t *testing.T) {
 	})
 }
 
+// The way Explorer, robocopy and every downloader write: the size first, the
+// pieces in whatever order they come.
+func TestLive_AFileWrittenInPiecesIsThatFile(t *testing.T) {
+	r := newRig(t)
+	a := r.mounted(nil)
+	body := pattern("x", 300<<10)
+	f, err := os.Create(filepath.Join(a, "copy.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	const piece = 100 << 10
+	for _, at := range []int{piece, 2 * piece, 0} {
+		if _, err := f.WriteAt([]byte(body[at:at+piece]), int64(at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the file on the server", func() bool { return len(r.names()) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	same(t, "on the server", r.onServer("copy.bin"), body)
+	same(t, "in the mount", mustRead(t, filepath.Join(a, "copy.bin")), body)
+}
+
 // A program that writes a file and deletes it before closing it meant to
 // delete it.
 func TestLive_ADeletedOpenFileDoesNotComeBack(t *testing.T) {
@@ -231,7 +259,7 @@ func TestLive_ADeletedOpenFileDoesNotComeBack(t *testing.T) {
 	r.save("scratch.tmp", "x")
 	a := r.mounted(nil)
 	p := filepath.Join(a, "scratch.tmp")
-	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	f, err := openShared(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,8 +286,11 @@ func TestLive_ARenamedOpenFileIsSavedUnderItsNewName(t *testing.T) {
 	r := newRig(t)
 	r.save("draft.txt", "one\n")
 	a := r.mounted(nil)
-	f, err := os.OpenFile(filepath.Join(a, "draft.txt"), os.O_APPEND|os.O_WRONLY, 0)
+	f, err := openShared(filepath.Join(a, "draft.txt"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.WriteString(f, "two\n"); err != nil {

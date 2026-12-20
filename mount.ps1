@@ -73,26 +73,28 @@ try {
   Mounted 'R:' 'first'
   Mounted 'S:' 'second'
 
+  # -NoNewline and -Raw come after the path: they are the file system's own, and
+  # PowerShell knows them only once it has seen which drive it is asked about.
   $old = 'old line ' * 1000
   $new = 'new line ' * 1005
   Check 'the steps of the report: read on S:, change on R:, read again on S:' {
-    Set-Content -NoNewline 'R:\plan.txt' $old
+    Set-Content -LiteralPath 'R:\plan.txt' -Value $old -NoNewline
     WaitUntil 'the first version on the server' { (Test-Path (Join-Path $store 'plan.txt')) -and (OnServer 'plan.txt') -ceq $old }
-    Same 'S: at first' (Get-Content -Raw 'S:\plan.txt') $old
-    Set-Content -NoNewline 'R:\plan.txt' $new
+    Same 'S: at first' (Get-Content -LiteralPath 'S:\plan.txt' -Raw) $old
+    Set-Content -LiteralPath 'R:\plan.txt' -Value $new -NoNewline
     WaitUntil 'the change on the server' { (OnServer 'plan.txt') -ceq $new }
-    Same 'S: after the change' (Get-Content -Raw 'S:\plan.txt') $new
+    Same 'S: after the change' (Get-Content -LiteralPath 'S:\plan.txt' -Raw) $new
   }
   Check 'the same, with a change of the same length' {
     $other = 'NEW line ' * 1005
-    Set-Content -NoNewline 'R:\plan.txt' $other
+    Set-Content -LiteralPath 'R:\plan.txt' -Value $other -NoNewline
     WaitUntil 'the change on the server' { (OnServer 'plan.txt') -ceq $other }
     Same 'cmd type' ((cmd /c type S:\plan.txt) -join "`n") $other
     robocopy S:\ (Join-Path $base 'copied') plan.txt /NJH /NJS /NP | Out-Null
     Same 'robocopy' ([IO.File]::ReadAllText((Join-Path $base 'copied\plan.txt'))) $other
   }
   Check 'an edit on S: goes on from the change made on R:' {
-    Set-Content -NoNewline 'R:\plan.txt' "theirs`n"
+    Set-Content -LiteralPath 'R:\plan.txt' -Value "theirs`n" -NoNewline
     WaitUntil 'the change on the server' { (OnServer 'plan.txt') -ceq "theirs`n" }
     [IO.File]::AppendAllText('S:\plan.txt', "mine`n")
     WaitUntil 'the edit on the server' { (OnServer 'plan.txt') -ceq "theirs`nmine`n" }
@@ -102,14 +104,14 @@ try {
     try {
       $b = [Text.Encoding]::UTF8.GetBytes('MINE++')
       $f.Write($b, 0, $b.Length); $f.Flush()
-      Set-Content -NoNewline 'R:\plan.txt' 'somebody else'
+      Set-Content -LiteralPath 'R:\plan.txt' -Value 'somebody else' -NoNewline
       WaitUntil 'the other save' { (OnServer 'plan.txt') -ceq 'somebody else' }
     } finally { $f.Dispose() }
     WaitUntil 'the second copy' { @(Get-ChildItem $store -Filter 'plan (conflict *.txt').Count -eq 1 }
     $copy = (Get-ChildItem $store -Filter 'plan (conflict *.txt').Name
     Same 'the second copy' (OnServer $copy) "MINE++`nmine`n"
     Same 'the file' (OnServer 'plan.txt') 'somebody else'
-    Same 'S:, opened again' (Get-Content -Raw 'S:\plan.txt') 'somebody else'
+    Same 'S:, opened again' (Get-Content -LiteralPath 'S:\plan.txt' -Raw) 'somebody else'
     WaitUntil 'S: says so in its window' { (Get-Content -Raw (Join-Path $Out 'second.stderr')) -like "*$copy*" }
   }
   Check 'a file of 150 MB reads whole, and again from the cache' {
@@ -117,7 +119,9 @@ try {
     $bytes = [byte[]]::new(150MB); [Random]::new(7).NextBytes($bytes); [IO.File]::WriteAllBytes($big, $bytes)
     Copy-Item $big 'R:\big.bin'
     $want = (Get-FileHash $big).Hash
-    WaitUntil 'the file on the server' { (Test-Path (Join-Path $store 'big.bin')) -and (Get-Item (Join-Path $store 'big.bin')).Length -eq 150MB } 60
+    WaitUntil 'the file on the server' { Test-Path (Join-Path $store 'big.bin') } 60
+    WaitUntil 'all of it' { (Get-Item (Join-Path $store 'big.bin')).Length -ge 150MB }
+    Same 'its size there' (Get-Item (Join-Path $store 'big.bin')).Length 150MB
     foreach ($n in 'cold', 'warm') {
       $t = Measure-Command { $got = (Get-FileHash 'S:\big.bin').Hash }
       Same "the hash, $n" $got $want

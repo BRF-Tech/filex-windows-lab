@@ -38,3 +38,6 @@ func closeACopy(f *os.File) error {
 	}
 	return syscall.Close(fd)
 }
+
+// openShared opens a file that may be renamed and deleted meanwhile: any file.
+func openShared(p string) (*os.File, error) { return os.OpenFile(p, os.O_RDWR, 0) }
