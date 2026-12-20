@@ -169,7 +169,7 @@ try {
   $s = $null
   [void](Invoke-RestMethod 'http://127.0.0.1:18081/api/auth/login' -Method Post -ContentType 'application/json' -SessionVariable s -Body (@{ email = $email; password = $pw } | ConvertTo-Json))
   $st = Invoke-RestMethod 'http://127.0.0.1:18081/api/admin/storages' -Method Post -ContentType 'application/json' -WebSession $s -Body (@{
-      name = 'docs'; driver = 'local'; mount_path = $store; enabled = $true; sync_mode = 'on_demand'; config = @{ path = $store } } | ConvertTo-Json)
+      name = 'docs'; driver = 'local'; mount_path = $store; enabled = $true; sync_mode = 'poll'; config = @{ path = $store } } | ConvertTo-Json)
   "storage: $(($st | ConvertTo-Json -Compress -Depth 3).Substring(0, 80))..."
 
   net use $Drive 'http://127.0.0.1:18081/dav/docs' $pw "/user:$email" /persistent:no
