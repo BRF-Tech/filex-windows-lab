@@ -1,0 +1,89 @@
+# Windows' own WebDAV client (the WebClient service, `net use`) against a
+# real `filex serve` on the same runner: what Explorer, Notepad's save window
+# and Office do to a mapped drive, played with the same Win32 calls, with
+# every WebDAV request logged by davlog (no Authorization header).
+#
+# The server is a filex release (its published filex.exe) and, when
+# webdav/fix.patch is there, that release's source with the patch applied.
+# No secrets: the server, its account and its password are made up by
+# webdav.ps1 for the job and end with the runner.
+name: WebDAV client
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [webdav-client]
+
+permissions:
+  contents: read
+
+env:
+  FILEX_REF: v0.72.0
+
+jobs:
+  webdav:
+    name: ${{ matrix.os }} ${{ matrix.server }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+        server: [release, patched]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: lab
+      - id: has
+        shell: bash
+        run: |
+          if [ "${{ matrix.server }}" = patched ] && [ ! -f lab/webdav/fix.patch ]; then
+            echo "run=0" >> "$GITHUB_OUTPUT"; echo "no webdav/fix.patch: nothing to test here"
+          else
+            echo "run=1" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.has.outputs.run == '1' && matrix.server == 'patched'
+        with:
+          repository: BRF-Tech/filex
+          ref: ${{ env.FILEX_REF }}
+          path: filex
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: steps.has.outputs.run == '1'
+        with:
+          go-version-file: lab/backend/go.mod
+          cache: ${{ matrix.server == 'patched' }}
+          cache-dependency-path: filex/backend/go.sum
+      - name: filex.exe and davlog.exe
+        if: steps.has.outputs.run == '1'
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          (cd lab && go build -o ../bin/davlog.exe ./davlog)
+          if [ "${{ matrix.server }}" = patched ]; then
+            git -C filex apply --stat --apply "$PWD/lab/webdav/fix.patch"
+            mkdir -p filex/backend/embed/admin filex/backend/embed/web
+            touch filex/backend/embed/admin/.keep filex/backend/embed/web/.keep
+            (cd filex/backend && go build -trimpath -o ../../bin/filex.exe ./cmd/filex)
+          else
+            arch=$(go env GOARCH)
+            gh release download "$FILEX_REF" -R BRF-Tech/filex -p "filex-windows-$arch.exe" -O bin/filex.exe
+          fi
+          ls -l bin
+      - name: the WebDAV client's checks
+        if: steps.has.outputs.run == '1'
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./lab/webdav.ps1 -Bin "$env:GITHUB_WORKSPACE\bin" -Out "$env:GITHUB_WORKSPACE\out" -Server ${{ matrix.server }}
+      - name: keep logs
+        if: always() && steps.has.outputs.run == '1'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: webdav-${{ matrix.os }}-${{ matrix.server }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
