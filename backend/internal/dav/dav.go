@@ -15,8 +15,7 @@
 //     forbidden writes deterministically return 403; x/net/webdav maps
 //     filesystem errors to 404/405, never 403) AND inside the FileSystem
 //     (defense in depth).
-//   - Class-2 locking via webdav.NewMemLS() so Windows drive mapping can
-//     write.
+//   - Class-2 locking (internal/davlock) so Windows drive mapping can write.
 //   - Best-effort DB node-cache + search-index + thumbnail sync after
 //     mutations (dbsync.go) — a sync failure never breaks the WebDAV reply.
 //
@@ -33,8 +32,6 @@ import (
 	"path"
 	"strconv"
 	"strings"
-
-	"golang.org/x/net/webdav"
 
 	"github.com/brf-tech/filex/backend/internal/acl"
 	"github.com/brf-tech/filex/backend/internal/activity"
@@ -132,7 +129,7 @@ type Config struct {
 // Handler is the /dav HTTP handler.
 type Handler struct {
 	cfg   Config
-	locks webdav.LockSystem
+	locks *davlock.System
 	auth  *protocolauth.Resolver
 	// sync is the shared post-write bookkeeping (node cache, search index,
 	// thumbnails, write hooks). Shared with every other protocol server so a
@@ -165,7 +162,7 @@ func NewHandler(cfg Config) *Handler {
 	// PUT got 412, and the server would meanwhile have let somebody else lock
 	// the same file. The lock said "exclusive" and stopped being true without
 	// telling anybody. See internal/davlock.
-	locks := webdav.LockSystem(davlock.NewMemory())
+	locks := davlock.NewMemory()
 	if cfg.LockDir != "" {
 		if ls, err := davlock.New(cfg.LockDir); err == nil {
 			locks = ls
@@ -232,6 +229,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(context.WithValue(r.Context(), downloadKey{}, true))
 		}
 	}
+	// A MOVE or COPY onto a file the library replaces by trashing it first:
+	// that file is being replaced, not deleted, and a new copy moved onto a
+	// document's name this way is the document's next save
+	// (protocolsync.Replacing, GitHub #197).
+	if r.Method == "MOVE" || r.Method == "COPY" {
+		r = r.WithContext(protocolsync.Replacing(r.Context()))
+	}
 
 	if status, msg := h.preGate(r, p); status != 0 {
 		http.Error(w, msg, status)
@@ -256,10 +260,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = noteQuotaAsked(r)
 	ctx, note := withRefusalNote(r.Context())
 	r = r.WithContext(ctx)
-	dh := &webdav.Handler{
+	dfs := newFS(h, p)
+	dh := &davlock.Handler{
 		Prefix:     base + Prefix,
-		FileSystem: newFS(h, p),
-		LockSystem: h.locks,
+		FileSystem: dfs,
+		Locks:      h.locks,
+		Exists:     dfs.exists,
 		Logger: func(req *http.Request, err error) {
 			if err != nil {
 				slog.Debug("webdav", slog.String("method", req.Method),
