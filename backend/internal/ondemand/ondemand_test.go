@@ -622,3 +622,49 @@ func TestFreshFileWaitsAndSaysSo(t *testing.T) {
 	g.tick(false)
 	eq(t, "uploaded once settled", g.r.has("new.txt"), true)
 }
+
+// A file whose modification time lies ahead of the clock (a machine or a
+// camera whose clock runs ahead, an archive that kept a later date) was not
+// written a moment ago: a new file and an edit alike are uploaded on the
+// first pass, not left until the clock passes that date (task #466). A file
+// written a moment ago by the same clock still waits for Settle. The engine's
+// clock is fixed and every file time here is taken from it, so the test
+// reads the same whenever it runs.
+func TestFileDatedAheadUploadsAtOnce(t *testing.T) {
+	g := newRig(t)
+	g.r.put("doc.txt", "one")
+	g.open("")
+	g.read("doc.txt")
+	at := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	now = func() time.Time { return at }
+	defer func() { now = time.Now }()
+	old := Settle
+	Settle = 3 * time.Second
+	defer func() { Settle = old }()
+
+	ahead := at.Add(48 * time.Hour)
+	if err := os.WriteFile(g.path("new.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(g.path("new.txt"), ahead, ahead)
+	g.f.edit(t, g.path("doc.txt"), "two!")
+	_ = os.Chtimes(g.path("doc.txt"), ahead, ahead)
+	g.tick(false)
+	got, _ := g.r.get("new.txt")
+	eq(t, "a new file dated ahead uploaded", got, "new")
+	got, _ = g.r.get("doc.txt")
+	eq(t, "an edit dated ahead uploaded", got, "two!")
+	eq(t, "nothing left for later", g.p.Unsettled(), false)
+
+	moment := at.Add(-time.Second)
+	if err := os.WriteFile(g.path("fresh.txt"), []byte("f"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(g.path("fresh.txt"), moment, moment)
+	g.tick(false)
+	eq(t, "a file written a moment ago waits", g.r.has("fresh.txt"), false)
+	eq(t, "and says so", g.p.Unsettled(), true)
+	at = at.Add(Settle)
+	g.tick(false)
+	eq(t, "uploaded once settled", g.r.has("fresh.txt"), true)
+}

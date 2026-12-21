@@ -246,6 +246,7 @@ func (h *Manager) vfNewFolder(w http.ResponseWriter, r *http.Request) {
 		writeDriverErr(w, r, "mkdir", err)
 		return
 	}
+	writehook.OnFolderCreated(r.Context(), current.ID, normalizeDBPath(fullRel), writehook.OriginManager)
 
 	// Mirror into DB cache so the very next index call shows the dir.
 	parentID, err := h.lookupDirID(r.Context(), current.ID, parentRel)
@@ -983,12 +984,12 @@ func (h *Manager) vfUpload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := h.checkQuota(r.Context(), 0, batch); err != nil {
+	if err := h.checkQuota(r.Context(), current.ID, 0, batch); err != nil {
 		if errors.Is(err, quota.ErrQuotaExceeded) {
 			slog.Info("upload refused: quota",
 				slog.Int64("user", quotastore.OwnerFrom(r.Context())),
 				slog.Int64("size", batch))
-			writeQuotaExceeded(w, r)
+			writeQuotaExceeded(w, r, err)
 			return
 		}
 		writeInternal(w, r, "vfUpload", err)
@@ -1147,6 +1148,8 @@ func (h *Manager) vfUpload(w http.ResponseWriter, r *http.Request) {
 			// Refresh the row pointer so the index entry carries the
 			// new size/mime — IndexNode keys off node fields.
 			if fresh, _ := h.Store.GetNode(r.Context(), existing.ID); fresh != nil {
+				prev := existing.Size
+				fresh.PrevSize = &prev
 				h.indexNode(r.Context(), fresh)
 				// Re-upload of an existing node — the bytes changed so
 				// the stored thumb is stale. Mark it pending and let
@@ -1596,7 +1599,7 @@ func (h *Manager) IngestFile(ctx context.Context, st *model.Storage, destRel, fi
 	// The ceiling, before a byte is written. For the public drop link the
 	// account measured is the LINK CREATOR (quotastore.OwnerFrom), because
 	// theirs is the disk being filled — the uploader has no account at all.
-	if err := h.checkQuota(ctx, size, size); err != nil {
+	if err := h.checkQuota(ctx, st.ID, size, size); err != nil {
 		return nil, err
 	}
 	// A file named exactly like an existing subfolder would leave `X` and `X/…`

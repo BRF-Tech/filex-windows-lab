@@ -485,6 +485,8 @@ var tokenSurfacePrefixes = []string{
 	"/api/files/", "/api/shares", "/api/notifications", "/api/me/", "/api/tokens", "/api/ws",
 	"/api/auth/me", "/api/auth/profile", "/api/auth/password", "/api/auth/totp/",
 	"/api/auth/s3-keys", "/api/auth/ssh-keys", "/api/auth/nfs-exports", "/api/auth/desktop/complete",
+	// A key ending itself on sign-out (#454): reached by a token and nothing else.
+	"/api/auth/token",
 	"/api/app-store",
 }
 
@@ -523,6 +525,14 @@ var readLevelMutations = map[string]bool{
 	"POST /api/files/manager/star/":      true,
 	"POST /api/files/manager/recent/":    true,
 	"PUT /api/files/manager/view-prefs/": true,
+	// Saved searches (0.69, search_saved.go): a person's own queries, kept
+	// like stars and view preferences - no file, share or account setting
+	// changes, and running one is a search, which `read` already allows. A
+	// person's `read` key keeps them (TestSavedSearches_AReadKeyKeepsThem);
+	// an app key or a key confined to a folder is refused whatever its verbs.
+	"POST /api/files/saved-searches":        true,
+	"PUT /api/files/saved-searches/{id}":    true,
+	"DELETE /api/files/saved-searches/{id}": true,
 	// #259: whether entries of the caller's own trash listing hold the bytes
 	// of a sha256 - a question in a body, like the listing it judges by
 	// (GET /manager/trash); nothing changes and nothing of an entry comes back.
@@ -560,8 +570,13 @@ var readLevelMutations = map[string]bool{
 	"POST /api/tokens":                      true,
 	"PATCH /api/tokens/{id}":                true,
 	"DELETE /api/tokens/{id}":               true,
-	"POST /api/auth/desktop/complete":       true,
-	"PUT /api/me/prefs/":                    true,
+	// A key ending itself (#454, "Sign out" in the apps): it only narrows
+	// access, so any key that may sign in may end - a person's `read` key
+	// does (TestRevokeSelf_APersonsReadKeyEndsItself); an app key is refused
+	// by the credential group whatever its verbs.
+	"DELETE /api/auth/token":          true,
+	"POST /api/auth/desktop/complete": true,
+	"PUT /api/me/prefs/":              true,
 	// "Always open with": the account's own choices, which moved out of the
 	// prefs document above (0.50, file associations) - personal state too.
 	"PUT /api/me/open-with/{ext}":       true,

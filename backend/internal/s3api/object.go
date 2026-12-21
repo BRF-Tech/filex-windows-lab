@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/brf-tech/filex/backend/internal/acl"
+	"github.com/brf-tech/filex/backend/internal/activity"
+	"github.com/brf-tech/filex/backend/internal/httpx"
 	"github.com/brf-tech/filex/backend/internal/model"
 	"github.com/brf-tech/filex/backend/internal/perm"
 	"github.com/brf-tech/filex/backend/internal/protocolauth"
@@ -46,7 +48,15 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, p *protocola
 		h.objectError(w, r, bodyWanted, http.StatusForbidden, "AccessDenied", "permission denied: your account lacks the files.download permission")
 		return
 	}
+	h.serveObject(w, r, st, key, bodyWanted)
+}
 
+// serveObject answers the headers and bytes of one object after the caller
+// has been authorized. Both the signed path and a public bucket's anonymous
+// GET/HEAD go through here, so Range, ETag, Last-Modified and the inert
+// content policy stay identical on every S3 read.
+func (h *Handler) serveObject(w http.ResponseWriter, r *http.Request, st *model.Storage, key string, bodyWanted bool) {
+	ctx := r.Context()
 	drv, err := h.cfg.Resolver(st.ID)
 	if err != nil {
 		h.objectError(w, r, bodyWanted, http.StatusInternalServerError, "InternalError", "storage unavailable")
@@ -83,12 +93,28 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, p *protocola
 	// nothing at all when it cannot be known — never a synthesised value. See
 	// etag.go.
 	etag := h.etagFor(ctx, src, stat, st.ID, key)
-	if code, ok := preconditionFailed(r, etag, stat.Mtime); !ok {
+
+	// runs: this answer lets a page or script run (the switch is on, and the
+	// object is a kind the inert policy would otherwise stop). Such an answer
+	// is never kept by a browser or a proxy, and never confirmed with a 304:
+	// the policy is not part of the object's ETag or Last-Modified, so a copy
+	// kept while the switch was on would go on running after the switch is
+	// turned off, and a 304 to a copy kept while it was off would leave the
+	// page inert after it is turned on. Found by the 0.70.1 trial on a real
+	// install (task #506): switch off, and the page a browser had opened a
+	// minute before still ran. Media and other kinds the policy never stops
+	// cache as before.
+	active := h.publicActiveContent(r, st)
+	runs := active && httpx.InertPolicy(httpx.ServedType(stat.Mime, key)) != ""
+	if code, ok := preconditionFailed(r, etag, stat.Mtime); !ok && !(runs && code == http.StatusNotModified) {
 		h.objectError(w, r, bodyWanted, code, precondCode(code), "the precondition you specified did not hold")
 		return
 	}
 
-	setObjectHeaders(w, stat, etag)
+	setObjectHeaders(w, stat, etag, key, !active)
+	if runs {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 
 	if !bodyWanted {
 		w.WriteHeader(http.StatusOK)
@@ -110,6 +136,21 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, p *protocola
 		// HTTP server does, and refusing would break clients that send a
 		// header we simply do not understand.
 		rng = nil
+	}
+
+	// A GET of the object from its first byte is a download, and a row of
+	// the file activity log once the body is out (a ranged read further in
+	// is a piece of one).
+	if bodyWanted && r.Method == http.MethodGet && (rng == nil || !src.CanRange() || rng.off == 0) {
+		read := activity.NewRead(ctx, st.ID, key, stat.Size)
+		if rng != nil && src.CanRange() {
+			// A client that downloads in parts asks for the first one from
+			// byte 0: that request is the download, and complete when its
+			// part is.
+			read.Expect(rng.length)
+		}
+		w = activity.ReadWriter(w, read, 0)
+		defer read.Done()
 	}
 
 	if rng != nil && src.CanRange() {
@@ -176,7 +217,25 @@ func (h *Handler) readable(p *protocolauth.Principal, set *acl.Set, key string) 
 	return set.Effective(key) >= acl.LevelViewer
 }
 
-func setObjectHeaders(w http.ResponseWriter, stat storage.Object, etag string) {
+// publicActiveContent reports whether an object of st is answered without the
+// inert policy: st is public, its administrator turned on
+// `public_active_content` (storage.PublicActiveContentKey; off by default,
+// task #506), and the request came in on the dedicated S3 host, where the
+// bucket owner may serve lesson HTML/SCORM/JS inside its own site.
+//
+// ⚠ Every other read keeps the policy: /s3 on the app's host (the same object
+// opened there would run on filex's origin), a private storage, and a public
+// one with the switch off - exactly what every read got before the switch
+// existed. The dedicated host is recognised by its name: routes.go hands the
+// gateway every request whose Host matches FILEX_S3_DOMAIN before anything
+// else of filex's sees it, so a request on /s3 never carries that Host.
+func (h *Handler) publicActiveContent(r *http.Request, st *model.Storage) bool {
+	return st.PublicAccess == model.PublicAccessRead &&
+		h.cfg.Domain != "" && HostMatches(h.cfg.Domain, r.Host) &&
+		storage.PublicActiveContentIn(st.ConfigJSON)
+}
+
+func setObjectHeaders(w http.ResponseWriter, stat storage.Object, etag, key string, protectActive bool) {
 	// ⚠⚠ Content-Length, on HEAD as well as GET. A HEAD carries no body, so Go
 	// answers `Content-Length: 0` unless the handler sets one — and the size is
 	// the whole reason a client sends a HEAD. Without it rclone uploaded a file
@@ -187,8 +246,22 @@ func setObjectHeaders(w http.ResponseWriter, stat storage.Object, etag string) {
 	if etag != "" {
 		w.Header().Set("ETag", etag)
 	}
-	if stat.Mime != "" {
-		w.Header().Set("Content-Type", stat.Mime)
+	// The type recorded for the object, else the one its name implies - never
+	// left for net/http to guess from the bytes, so a HEAD and the GET after
+	// it agree - with the headers every file body filex serves carries: an
+	// address of this gateway opened in a browser is a page of filex's origin
+	// (/s3 shares the app's host), and an active kind (HTML, SVG, XML) must
+	// render there as an inert document, never as one of filex's own pages
+	// (httpx.ProtectServedFile). S3 clients read the type and ignore the rest.
+	// The one exception is a public storage whose administrator turned on
+	// `public_active_content`, read on the dedicated S3 host
+	// (publicActiveContent): its owner embeds the objects (LMS lessons) and
+	// needs their scripts to run (httpx.ServeActiveFile).
+	contentType := httpx.ServedType(stat.Mime, key)
+	if protectActive {
+		httpx.ProtectServedFile(w.Header(), contentType)
+	} else {
+		httpx.ServeActiveFile(w.Header(), contentType)
 	}
 	if !stat.Mtime.IsZero() {
 		w.Header().Set("Last-Modified", stat.Mtime.UTC().Format(http.TimeFormat))

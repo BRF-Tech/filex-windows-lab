@@ -22,6 +22,7 @@ import (
 	"github.com/go-chi/cors"
 
 	"github.com/brf-tech/filex/backend/internal/acl"
+	"github.com/brf-tech/filex/backend/internal/activity"
 	"github.com/brf-tech/filex/backend/internal/api/handlers"
 	"github.com/brf-tech/filex/backend/internal/appstore"
 	"github.com/brf-tech/filex/backend/internal/archivecli"
@@ -105,10 +106,13 @@ type Deps struct {
 	Thumbs   *thumb.Pipeline
 	// ThumbRefresh draws what a listing finds missing or stale. Nil: listings
 	// draw nothing (thumbnails off, or a test router).
-	ThumbRefresh    *thumb.Refresher
-	Share           *share.Service
-	OnlyOffice      *onlyoffice.Service
-	Ops             *ops.Service
+	ThumbRefresh *thumb.Refresher
+	Share        *share.Service
+	OnlyOffice   *onlyoffice.Service
+	Ops          *ops.Service
+	// Activity is the file activity log's writer and reader
+	// (internal/activity). Nil: the File activity page reads an empty log.
+	Activity        *activity.Recorder
 	Trash           *trash.Service
 	Quota           *quota.Service
 	Versions        *versioning.Service
@@ -277,6 +281,7 @@ type Deps struct {
 	// binary) applies them. Nil = the feature is off; the admin endpoints then
 	// report a "disabled" status instead of disappearing. See docs/UPDATES.md.
 	Updater *update.Service
+	Doctor  http.Handler
 	// Staging is the on-disk staging area for resumable uploads. Constructed
 	// in BuildRouter from Cfg.Upload.StagingDir when nil.
 	Staging *staging.Area
@@ -392,7 +397,20 @@ func BuildRouter(d *Deps) http.Handler {
 		thumbSigner = thumb.NewSigner(d.Store, d.Cfg.Thumbs.URLTTL)
 	}
 	if d.External == nil {
-		d.External = external.New(d.Store)
+		// Built the way server.New builds it: the secrets sealed with the
+		// instance's key (external/secret.go).
+		extSecrets, err := external.NewSecrets(d.Cfg.SecretKey)
+		if err != nil {
+			slog.Warn("external services: the secret box", slog.String("err", err.Error()))
+		}
+		d.External = external.New(d.Store).UseSecrets(extSecrets)
+	}
+	// The secrets the environment gives (FILEX_ONLYOFFICE_JWT): read while
+	// filex runs, never stored, by the resolver and the capability probe
+	// alike (external/secret.go).
+	d.External.UseEnvSecrets(external.EnvSecrets(d.Cfg))
+	if d.Caps != nil {
+		d.Caps.SetEnvSecrets(external.EnvSecrets(d.Cfg))
 	}
 	d.Space = space.Ensure(d.Space, d.StorageResolver, d.Quota)
 	if d.LoginGuard == nil && d.Store != nil {
@@ -471,6 +489,10 @@ func BuildRouter(d *Deps) http.Handler {
 
 	r.Use(LoggerAt(d.Cfg.BasePath))
 	r.Use(Recoverer)
+	// The file activity log's "from where" (internal/activity): the client's
+	// address as filex believes it (trusted proxies only), on every request,
+	// for the rows a handler or the write hook records further down.
+	r.Use(activitySource)
 	// Task #92: the ONLYOFFICE editor's frame on its own origin
 	// (FILEX_ONLYOFFICE_FRAME_ORIGIN, normally the document server's). On that
 	// host filex answers /filex-frame/editor and nothing else - never the SPA,
@@ -548,7 +570,9 @@ func BuildRouter(d *Deps) http.Handler {
 	// (X-Filex-Accept-Prepare) has to be able to read how long to wait.
 	// X-Filex-Text-Dialect: how a .csv an app reads is written (app_ui_csv.go),
 	// read by the explorer embedded on another origin too; X-Filex-Version:
-	// the version an app read, its next save's `expect` (app_ui_beside.go).
+	// the version an app read, its next save's `expect` (app_ui_beside.go), and
+	// the version of the text the built-in editor read (manager.go streamBody,
+	// save-text's `expect`, GitHub #190).
 	// WWW-Authenticate and Mcp-Session-Id: an MCP client running in a
 	// browser on a listed origin reads the OAuth challenge of a 401 and the
 	// session the MCP endpoint opened (docs/MCP.md, OAuth).
@@ -1052,6 +1076,7 @@ func BuildRouter(d *Deps) http.Handler {
 	// A demo's audit page is a public page. Hide the addresses of the people
 	// reading it — see handlers/demo_redact.go.
 	auditH.DemoMode = d.Cfg.Demo.Mode
+	activityH := &handlers.FileActivity{Store: d.Store, Rec: d.Activity, DemoMode: d.Cfg.Demo.Mode}
 	syncAdmH := handlers.NewSyncAdmin(d.Store)
 	sharesAdmH := handlers.NewSharesAdmin(d.Store)
 	sharesAdmH.AttachTenants(tenants)
@@ -1835,6 +1860,11 @@ func BuildRouter(d *Deps) http.Handler {
 			r.With(handlers.RequirePermission(d.ACL, perm.AccessAPI)).Post("/api/tokens", selfTokensH.Create)
 			r.With(handlers.RequirePermission(d.ACL, perm.AccessAPI)).Patch("/api/tokens/{id}", selfTokensH.Update)
 			r.Delete("/api/tokens/{id}", selfTokensH.Delete)
+			// The key a request is made with ends itself: "Sign out" in the
+			// desktop and phone apps (task #454). Here, in this group, so an
+			// app token is refused like on every credential surface; a
+			// session gets 400 token_required from the handler.
+			r.Delete("/api/auth/token", selfTokensH.RevokeSelf)
 
 			// Self-service uploaders - a screenshot tool's, a shortcut's, a
 			// script's own key, folder and link rule (handlers/uploaders.go).
@@ -2006,6 +2036,10 @@ func BuildRouter(d *Deps) http.Handler {
 			// GET is provided for the SPA's `?q=` polling form.
 			r.Post("/search", sxh.Search)
 			r.Get("/search", sxh.Search)
+			r.Get("/saved-searches", sxh.SavedSearches)
+			r.Post("/saved-searches", sxh.SavedSearches)
+			r.Put("/saved-searches/{id}", sxh.SavedSearches)
+			r.Delete("/saved-searches/{id}", sxh.SavedSearches)
 			// The explorer's "Filter in this folder" box asks the search's own
 			// name rule which of the rows it holds answer the typed words
 			// (filex 0.54, task #207): one matcher, on the server.
@@ -2020,6 +2054,9 @@ func BuildRouter(d *Deps) http.Handler {
 			r.Post("/ops", oh.Submit)
 			r.Get("/ops/{id}", oh.Status)
 			r.With(write).Post("/ops/{id}/cancel", oh.Cancel)
+			r.With(write).Post("/ops/{id}/pause", oh.Pause)
+			r.With(write).Post("/ops/{id}/resume", oh.Resume)
+			r.With(write).Post("/ops/{id}/retry", oh.Retry)
 
 			// "Get short link" (handlers/short_links.go): the shortener app
 			// answers; the link must be one the caller may mail.
@@ -2430,6 +2467,10 @@ func BuildRouter(d *Deps) http.Handler {
 				audit := handlers.RequireAdminPermission(d.ACL, perm.AdminAudit)
 				r.With(audit).Get("/audit", auditH.List)
 				r.With(audit).Get("/audit/", auditH.List)
+				// The file activity log (GitHub #191): read under the same
+				// permission as the audit log, never written through here.
+				r.With(audit).Get("/file-activity", activityH.List)
+				r.With(audit).Get("/file-activity.csv", activityH.CSV)
 
 				// Read-only views of the instance. Instance-wide ones keep
 				// their own requireSupertenant inside the handler.
@@ -2844,6 +2885,12 @@ func BuildRouter(d *Deps) http.Handler {
 				// the network), /check forces a fetch, /apply installs.
 				updateH := handlers.NewUpdate(d.Updater)
 				r.Get("/update", updateH.Status)
+				// POST: a run writes and deletes a probe object on every
+				// writable storage, so no prefetch, crawler or cache may
+				// start one (#237).
+				if d.Doctor != nil {
+					r.Post("/doctor", d.Doctor.ServeHTTP)
+				}
 				r.Post("/update/check", updateH.Check)
 				r.Post("/update/apply", updateH.Apply)
 
@@ -3023,6 +3070,7 @@ func BuildRouter(d *Deps) http.Handler {
 	}
 	aiAdmin := handlers.NewAIAdmin(handlers.AIAdminDeps{
 		Store:           d.Store,
+		Activity:        d.Activity,
 		Caps:            d.Caps,
 		Worker:          d.Worker,
 		Queue:           d.Queue,

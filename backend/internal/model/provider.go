@@ -28,8 +28,9 @@ const DefaultProviderSlug = "default"
 // admins see every tenant. There must be at most one, it should be a hardened
 // realm, and a local bootstrap admin remains the break-glass path.
 type Provider struct {
-	ID   int64  `json:"id"`
-	Slug string `json:"slug"`
+	QuotaBytes int64  `json:"quota_bytes"`
+	ID         int64  `json:"id"`
+	Slug       string `json:"slug"`
 	// Realm is the tenant's sign-in name (migration 00073, package tenant):
 	// the sign-in form's Realm field and `realm/name` over SFTP. Set when the
 	// tenant is created and never changed — UpdateProvider does not write it.
@@ -73,6 +74,17 @@ type Provider struct {
 	// set, to keep the old behaviour, and nobody has saved it since. Filled
 	// by the API from the upgrade's record, not a column.
 	OIDCTrustEmailByUpgrade bool `json:"oidc_trust_email_by_upgrade,omitempty"`
+
+	// AllowedEmailDomains are the email domains the tenant accepts (migration
+	// 00152, docs/TENANT-ADMIN.md "Allowed email domains"): an administrator
+	// of the tenant opens accounts with an address at one of them only, and an
+	// account of the tenant changes its address to one of them only. Empty:
+	// every address. Each in the spelling tenantdomain.NormalizeEmailDomain
+	// gives; the API answers them the way they are read (providerOut). Only
+	// the platform operator sets them
+	// (db.Store.SetProviderAllowedEmailDomains), and UpdateProvider never
+	// writes them.
+	AllowedEmailDomains []string `json:"allowed_email_domains"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

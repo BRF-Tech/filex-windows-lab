@@ -813,6 +813,9 @@ type Store interface {
 	InsertAuditEntry(ctx context.Context, e *model.AuditEntry) error
 	ListAuditRecent(ctx context.Context, limit int) ([]*model.AuditEntry, error)
 	ListAuditFiltered(ctx context.Context, userID *int64, action string, from, to *time.Time, limit, offset int) ([]*AuditEntryWithUser, int64, error)
+	// ListAuditPage is ListAuditFiltered with the tenant in the query: one
+	// page of AuditQuery's rows, newest first, and how many rows match.
+	ListAuditPage(ctx context.Context, q AuditQuery) ([]*AuditEntryWithUser, int64, error)
 
 	// Settings
 	GetSetting(ctx context.Context, key string) (string, error)
@@ -894,6 +897,7 @@ type Store interface {
 	AllNodesForIndex(ctx context.Context) ([]*model.Node, error)
 
 	// Quota
+	TenantUsage(ctx context.Context, userID, storageID int64, includeUnlimited bool) (used, pending, limit int64, err error)
 	GetUserUsage(ctx context.Context, userID int64) (used, limit int64, err error)
 	IncrementUserUsage(ctx context.Context, userID int64, delta int64) error
 	SetUserQuota(ctx context.Context, userID int64, bytes int64) error
@@ -1268,6 +1272,9 @@ type Store interface {
 	CountLiveDrafts(ctx context.Context, userID int64) (int, error)
 	DeleteDraft(ctx context.Context, id int64) error
 
+	// Personal saved searches, including through Store wrappers.
+	SavedSearchStore
+
 	// Recent searches (migration 00090, task #168) - what a person searched
 	// for in a search box that keeps its history on the server (the admin
 	// panel's), newest first. Written once for every engine (RecentSearchSQL).
@@ -1521,6 +1528,10 @@ type Store interface {
 	// SetProviderAllowInsecureAuth is the operator's per-tenant switch;
 	// UpdateProvider never writes the column.
 	SetProviderAllowInsecureAuth(ctx context.Context, providerID int64, allow bool) error
+	// SetProviderAllowedEmailDomains writes the email domains a tenant accepts
+	// (model.Provider.AllowedEmailDomains), already normalised; none = every
+	// address. UpdateProvider never writes the column.
+	SetProviderAllowedEmailDomains(ctx context.Context, providerID int64, domains []string) error
 
 	// A tenant's own domains (one tenant per domain).
 	ListProviderDomains(ctx context.Context, providerID int64) ([]*model.ProviderDomain, error)
@@ -1664,6 +1675,23 @@ type AppLink struct {
 	// ?section=`). Empty View when the app has no home page to open.
 	View    string `json:"view,omitempty"`
 	Section string `json:"section,omitempty"`
+}
+
+// AuditQuery is one page of the Audit log (Store.ListAuditPage).
+type AuditQuery struct {
+	UserID *int64
+	// Action is an exact action, or resource prefixes (AuditActionPrefixes).
+	Action   string
+	From, To *time.Time
+	// TenantID confines the page to the rows of one tenant
+	// (audit_log.tenant_id): a tenant administrator's view. nil reads every
+	// row - the platform operator, or an install without tenants.
+	//
+	// ⚠⚠ In the query, never after it: a page read first and filtered in Go
+	// came back short or empty and its total counted the page, not the log
+	// (GitHub #191).
+	TenantID      *int64
+	Limit, Offset int
 }
 
 // AuditEntryWithUser is an audit row joined with the user.email column
