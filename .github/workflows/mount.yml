@@ -10,7 +10,8 @@
 #   gh workflow run mount.yml -R BRF-Tech/filex-windows-lab
 #
 # [program only] in the message of the commit leaves out the tests in Go, on both
-# systems, for a commit that changes nothing but mount.ps1.
+# systems, for a commit that changes nothing but mount.ps1. [only some words] runs
+# just the checks of mount.ps1 with those words in their name.
 name: filex mount
 
 on:
@@ -73,12 +74,15 @@ jobs:
         # Two uploads of more than two minutes and 90 documents saved by two
         # people are part of it.
         timeout-minutes: 50
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           Push-Location backend
           go build -trimpath -o ../bin/filex.exe ./cmd/filex
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Pop-Location
-          ./mount.ps1 -Filex "$env:GITHUB_WORKSPACE\bin\filex.exe" -Out "$env:GITHUB_WORKSPACE\out"
+          $only = if ($env:MESSAGE -match '\[only ([^\]]+)\]') { $Matches[1] } else { '' }
+          ./mount.ps1 -Filex "$env:GITHUB_WORKSPACE\bin\filex.exe" -Out "$env:GITHUB_WORKSPACE\out" -Only $only
       - name: keep logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
