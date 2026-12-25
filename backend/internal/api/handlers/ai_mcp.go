@@ -458,8 +458,9 @@ type mcpUnzipOut struct {
 	// system-caused) rather than skipped for a permanent reason such as a
 	// zip-slip entry or a kind conflict.
 	Refused int `json:"refused,omitempty"`
-	// Skipped: the members left out for their names, one by one (name and
-	// reason: unsafe_path, name_not_allowed, name_too_long), at most 100;
+	// Skipped: the members left out, one by one (name and reason:
+	// unsafe_path, name_not_allowed, name_too_long, encrypted_folder), at
+	// most 100;
 	// SkippedMore counts the rest (task #238).
 	Skipped     []skippedMember `json:"skipped,omitempty"`
 	SkippedMore int             `json:"skipped_more,omitempty"`
@@ -846,9 +847,9 @@ func mcpSearch(ctx context.Context, ops *aiOps, idx *search.Index, p, query stri
 	}
 
 	root, confined := confine.RootFromToken(ctx)
-	var set *acl.Set
-	if ops.acl != nil {
-		set, _ = ops.acl.LoadSet(ctx, auth.UserFrom(ctx), s)
+	set, err := ops.hitSet(ctx, s)
+	if err != nil {
+		return nil, err
 	}
 
 	seen := map[string]bool{}

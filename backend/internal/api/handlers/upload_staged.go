@@ -84,12 +84,17 @@ type StagedUpload struct {
 	// A retry of a part must not change the bytes during digest verification.
 	sessions     keylock.Map
 	reservations keylock.Map
-	Store        db.Store
-	Manager      *Manager
-	Area         *staging.Area
-	Ops          *ops.Service
-	Quota        *quota.Service
-	ACL          *acl.Resolver
+	// The resumable uploads a request is sending bytes to now
+	// (upload_resumable.go).
+	transfers resumableTransfers
+	// readmit is the chain of gates in front of the upload routes (AttachReadmit).
+	readmit func(http.Handler) http.Handler
+	Store   db.Store
+	Manager *Manager
+	Area    *staging.Area
+	Ops     *ops.Service
+	Quota   *quota.Service
+	ACL     *acl.Resolver
 
 	// ChunkSize is the default part size handed to clients that do not ask.
 	ChunkSize int64
@@ -150,6 +155,10 @@ func NewStagedUpload(store db.Store, mgr *Manager, area *staging.Area, opsSvc *o
 // stored key, because an upload id is not a capability.
 func (h *StagedUpload) AttachACL(r *acl.Resolver) { h.ACL = r }
 
+// AttachReadmit wires the gates a request passed on its way here, judging it
+// by what the database says now (auth.Readmit first). stillAllowed asks them.
+func (h *StagedUpload) AttachReadmit(gates func(http.Handler) http.Handler) { h.readmit = gates }
+
 // ── begin ───────────────────────────────────────────────────────────────────
 
 type beginRequest struct {
@@ -160,6 +169,10 @@ type beginRequest struct {
 	Mime      string `json:"mime,omitempty"`
 	Hash      string `json:"hash,omitempty"` // "sha256:<hex>" or "md5:<hex>"
 	ChunkSize int64  `json:"chunk_size,omitempty"`
+
+	// expect is the resumable protocol's precondition (upload_expect.go):
+	// this one takes it at commit, in the query.
+	expect string
 }
 
 // Begin reserves a staging directory for a new upload.
@@ -175,6 +188,26 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 	if req.Name == "" {
 		req.Name = req.Filename
 	}
+	row, ok := h.reserve(w, r, req)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":         row.ID,
+		"chunk_size": row.ChunkSize,
+		"chunkSize":  row.ChunkSize, // camelCase alias — see docs/UPLOADS.md
+		"offset":     int64(0),
+		"total_size": req.Size,
+		"state":      row.State,
+		"expires_at": row.ExpiresAt,
+	})
+}
+
+// reserve checks everything a new upload is held to and opens its staging
+// directory and its row. It is the one door of both protocols that stage a
+// person's upload: Begin, and the resumable upload an operating system speaks
+// (upload_resumable.go). A refusal is answered here, and ok is false.
+func (h *StagedUpload) reserve(w http.ResponseWriter, r *http.Request, req beginRequest) (row *model.StagedUpload, ok bool) {
 	// resolveAdapterDir is the shared first half of every mutation: adapter
 	// split, `..` rejection, tenant-scoped storage lookup and the ≥editor ACL
 	// check on the destination directory. Reused rather than re-implemented on
@@ -182,11 +215,11 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 	// wrong.
 	st, destRel, _, ok := h.Manager.resolveAdapterDir(w, r, req.Path, "")
 	if !ok {
-		return
+		return nil, false
 	}
 	if st.ReadOnly {
 		writeReadOnly(w, r, http.StatusForbidden)
-		return
+		return nil, false
 	}
 	name, nameErr := checkUploadName(req.Name)
 	if nameErr != nil {
@@ -203,46 +236,46 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 		}
 		if !keepsExistingName(nameErr, exists) {
 			writeNameRefusal(w, r, nameErr)
-			return
+			return nil, false
 		}
 		name = base
 	}
 	if req.Size < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad size"})
-		return
+		return nil, false
 	}
 	if req.Hash != "" {
 		if _, _, err := parseDeclaredHash(req.Hash); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
+			return nil, false
 		}
 	}
 	fullRel := path.Join(destRel, name)
 	if gate(w, r, h.ACL, st.ID, writegate.Writes(fullRel)) {
-		return
+		return nil, false
 	}
 
 	chunk, err := h.effectiveChunk(req.ChunkSize, req.Size)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
+		return nil, false
 	}
 
 	drv, err := h.Manager.StorageResolver(st.ID)
 	if err != nil {
 		writeInternal(w, r, "no driver", err)
-		return
+		return nil, false
 	}
 	if _, isWriter := drv.(storage.Writer); !isWriter {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "driver does not support write"})
-		return
+		return nil, false
 	}
 	// Early, cheap conflict feedback: refuse now rather than after the user has
 	// pushed 4 GB into a name that is already a folder. Re-checked at commit,
 	// which is the authoritative moment.
 	if err := storage.EnsureFileTarget(r.Context(), drv, fullRel); err != nil {
 		writeDriverErr(w, r, "", err)
-		return
+		return nil, false
 	}
 	// resolveAdapterDir asked only for the folder's level: adding a file is
 	// files.create, replacing one that is there is files.modify.
@@ -254,13 +287,19 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 	// (task #238).
 	if storage.IsNameTooLong(serr) {
 		writeNameRefusal(w, r, serr)
-		return
+		return nil, false
 	}
 	if serr == nil {
 		stagedNeed = perm.FilesModify
 	}
 	if !h.Manager.require(w, r, st, fullRel, stagedNeed, "insufficient permission") {
-		return
+		return nil, false
+	}
+	// Asked again at commit, which is the moment that counts; asked here so a
+	// client whose file is already there does not send it first.
+	if !uploadExpectHolds(r.Context(), h.Store, h.Manager.StorageResolver, st.ID, fullRel, req.expect) {
+		writePreconditionFailed(w)
+		return nil, false
 	}
 	// A new key file or `.fxe` is a new encryption (e2e_policy_gate.go) —
 	// asked at begin, like the permission, and not again at commit. Whether
@@ -269,7 +308,7 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 	// stagedNeed's is not the file, and gone again before the commit it lets
 	// the file land.
 	if refuseE2EWrite(w, r, h.Manager.E2EPolicy, drv, st, fullRel) {
-		return
+		return nil, false
 	}
 
 	userID := currentUserID(r.Context())
@@ -279,7 +318,7 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 		unlock, err := h.lockReservation(r.Context(), userID)
 		if err != nil {
 			writeInternal(w, r, "quota", err)
-			return
+			return nil, false
 		}
 		defer unlock()
 	}
@@ -296,10 +335,10 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 					slog.Int64("user", userID),
 					slog.Int64("size", req.Size))
 				writeQuotaExceeded(w, r, qerr)
-				return
+				return nil, false
 			}
 			writeInternal(w, r, "Begin", qerr)
-			return
+			return nil, false
 		}
 	}
 	// Disk guard: the whole object passes through staging, so accepting an
@@ -320,21 +359,21 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 			// Not a full disk: the staging area itself failed (its root
 			// would not open), and its words name the server's disk.
 			writeInternal(w, r, "staged upload: staging disk", err)
-			return
+			return nil, false
 		}
 		writeJSON(w, http.StatusInsufficientStorage, map[string]string{
 			"error": err.Error(),
 			"code":  "NO_DISK_SPACE",
 		})
-		return
+		return nil, false
 	}
 
 	id := uuid.NewString()
 	if _, err := h.Area.Create(id, req.Size, chunk, req.Hash); err != nil {
 		writeInternal(w, r, "Begin", err)
-		return
+		return nil, false
 	}
-	row := &model.StagedUpload{
+	row = &model.StagedUpload{
 		ID:         id,
 		StorageID:  st.ID,
 		StorageKey: fullRel,
@@ -349,7 +388,7 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 	if err := h.Store.CreateStagedUpload(r.Context(), row); err != nil {
 		_ = h.Area.Remove(id)
 		writeInternal(w, r, "persist staged upload", err)
-		return
+		return nil, false
 	}
 	metrics.StagedBegun.Inc()
 	metrics.StagedInFlight.Inc()
@@ -360,15 +399,7 @@ func (h *StagedUpload) Begin(w http.ResponseWriter, r *http.Request) {
 		slog.Int64("size", req.Size),
 		slog.Int64("chunk", chunk))
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":         id,
-		"chunk_size": chunk,
-		"chunkSize":  chunk, // camelCase alias — see docs/UPLOADS.md
-		"offset":     int64(0),
-		"total_size": req.Size,
-		"state":      row.State,
-		"expires_at": row.ExpiresAt,
-	})
+	return row, true
 }
 
 // ── put (one chunk) ─────────────────────────────────────────────────────────
@@ -596,18 +627,27 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if answer, ok := h.commitRow(w, r, row); ok {
+		writeJSON(w, http.StatusAccepted, answer)
+	}
+}
+
+// commitRow is the commit of an upload the caller authorized, with the
+// session's lock held: the answer to give, or ok=false with the refusal
+// written. The request's query carries `expect` and `e2e_convert`.
+func (h *StagedUpload) commitRow(w http.ResponseWriter, r *http.Request, row *model.StagedUpload) (answer map[string]any, ok bool) {
 	switch row.State {
 	case model.StagedUploadStaging, model.StagedUploadFailed:
 		// `failed` is committable on purpose: the staging directory is kept on
 		// a failed transfer precisely so it can be retried without re-sending.
 	default:
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "upload is already " + row.State})
-		return
+		return nil, false
 	}
 	m, err := h.Area.Manifest(row.ID)
 	if err != nil {
 		h.writeStagingErr(w, r, err)
-		return
+		return nil, false
 	}
 	// Size is verified before anything is accepted: Complete() means every part
 	// of the declared grid is present AND the sizes add up to the declared
@@ -618,21 +658,21 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 			"offset":     m.Offset(),
 			"total_size": m.TotalSize,
 		})
-		return
+		return nil, false
 	}
 	if m.TotalSize != row.TotalSize {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "declared size changed"})
-		return
+		return nil, false
 	}
 	digest, err := h.commitDigest(r.Context(), row, m)
 	if err != nil {
 		var refused *hashRefusal
 		if errors.As(err, &refused) {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": refused.Error()})
-			return
+			return nil, false
 		}
 		writeInternal(w, r, "staged commit: hash", err, slog.String("id", row.ID))
-		return
+		return nil, false
 	}
 
 	if h.Ops == nil {
@@ -640,25 +680,25 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 		// can never be transferred would leave the row stuck in `committing`,
 		// where neither a retry nor an abort can reach it.
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "ops queue unavailable"})
-		return
+		return nil, false
 	}
 	st, err := h.Store.GetStorage(r.Context(), row.StorageID)
 	if err != nil || st == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "storage not found"})
-		return
+		return nil, false
 	}
 	if st.ReadOnly {
 		writeReadOnly(w, r, http.StatusForbidden)
-		return
+		return nil, false
 	}
 	drv, err := h.Manager.StorageResolver(row.StorageID)
 	if err != nil {
 		writeInternal(w, r, "no driver", err)
-		return
+		return nil, false
 	}
 	if err := storage.EnsureFileTarget(r.Context(), drv, row.StorageKey); err != nil {
 		writeDriverErr(w, r, "", err)
-		return
+		return nil, false
 	}
 	// The same overwrite precondition as the multipart path (upload_expect.go),
 	// taken at COMMIT: that is the moment the file is replaced, and on a large
@@ -670,7 +710,7 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 	}
 	if !uploadExpectHolds(r.Context(), h.Store, resolve, row.StorageID, row.StorageKey, r.URL.Query().Get("expect")) {
 		writePreconditionFailed(w)
-		return
+		return nil, false
 	}
 
 	// The last moment at which the bytes we are about to replace still exist,
@@ -701,7 +741,7 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 		writeSnapshotFailed(w, r, "staged commit: snapshot", err,
 			slog.String("id", row.ID), slog.Int64("storage", row.StorageID),
 			slog.String("path", row.StorageKey))
-		return
+		return nil, false
 	}
 
 	mime := row.Mime
@@ -713,16 +753,13 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 	node, err := h.publishStagedNode(r.Context(), row, mime, m, digest)
 	if err != nil {
 		writeInternal(w, r, "node", err)
-		return
+		return nil, false
 	}
 
 	bg := context.WithoutCancel(r.Context())
-	if err := h.Store.AttachStagedUploadTarget(bg, row.ID, node.ID, 0); err != nil {
-		slog.Warn("staged upload: attach node", slog.String("id", row.ID), slog.String("err", err.Error()))
-	}
 	if err := h.Store.UpdateStagedUploadState(bg, row.ID, model.StagedUploadCommitting, ""); err != nil {
 		writeInternal(w, r, "state", err)
-		return
+		return nil, false
 	}
 	op, err := h.Ops.Submit(bg, ops.OpUploadCommit, row.StorageID, []string{row.ID}, "")
 	if err != nil {
@@ -730,7 +767,7 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 		_ = h.Store.UpdateStagedUploadState(bg, row.ID, model.StagedUploadFailed,
 			apierr.EncodeErr(apierr.New("internal_error", nil, nil)))
 		writeInternal(w, r, "submit", err)
-		return
+		return nil, false
 	}
 	if err := h.Store.AttachStagedUploadTarget(bg, row.ID, node.ID, op.ID); err != nil {
 		slog.Warn("staged upload: attach op", slog.String("id", row.ID), slog.String("err", err.Error()))
@@ -745,7 +782,7 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 		slog.String("path", row.StorageKey),
 		slog.Int64("size", row.TotalSize))
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	return map[string]any{
 		"id":             row.ID,
 		"op_id":          op.ID,
 		"opId":           op.ID,
@@ -753,7 +790,7 @@ func (h *StagedUpload) Commit(w http.ResponseWriter, r *http.Request) {
 		"nodeId":         node.ID,
 		"path":           row.StorageKey,
 		"transfer_state": model.TransferStateStaged,
-	})
+	}, true
 }
 
 // ── abort ───────────────────────────────────────────────────────────────────
@@ -765,24 +802,32 @@ func (h *StagedUpload) Abort(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.abortRow(w, r, row) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+// abortRow drops an upload the caller authorized, with the session's lock
+// held. false: the refusal is written.
+func (h *StagedUpload) abortRow(w http.ResponseWriter, r *http.Request, row *model.StagedUpload) bool {
 	if row.State == model.StagedUploadCommitting {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error": "transfer in progress; cannot abort",
 		})
-		return
+		return false
 	}
 	if err := h.Area.Remove(row.ID); err != nil {
 		slog.Warn("staged upload: remove staging", slog.String("id", row.ID), slog.String("err", err.Error()))
 	}
 	if err := h.Store.DeleteStagedUpload(r.Context(), row.ID); err != nil {
 		writeInternal(w, r, "Abort", err)
-		return
+		return false
 	}
 	metrics.StagedAborted.Inc()
 	metrics.StagedInFlight.Dec()
 	metrics.StagedBytes.Sub(float64(row.ReceivedBytes))
 	slog.Info("staged upload abort", slog.String("id", row.ID), slog.String("path", row.StorageKey))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return true
 }
 
 // ── the transfer (ops.UploadCommitter) ──────────────────────────────────────
@@ -811,37 +856,89 @@ func (h *StagedUpload) CommitUpload(ctx context.Context, uploadID string, progre
 			metrics.StagedInFlight.Dec()
 			return nil
 		}
-		metrics.StagedFailed.Inc()
-		requestID := serverFaultID(nil)
-		err := stagedFailure(terr, requestID)
-		_ = h.Store.UpdateStagedUploadState(ctx, row.ID, model.StagedUploadFailed, apierr.EncodeErr(err))
-		slog.Warn("staged upload: transfer failed",
-			slog.String("id", row.ID),
-			slog.String("request_id", requestID),
-			slog.String("path", row.StorageKey),
-			slog.String("err", terr.Error()))
-		// ⚠ Everything below is what makes the failure VISIBLE, and it is the
-		// point of issue #16: the client was answered 202 the moment the last
-		// chunk landed, so by now it has already drawn a finished upload. A
-		// transfer that dies here used to leave exactly one WARN line in the
-		// server log — the node stayed at "staged" (identical to still in
-		// flight), no notification fired, and the user's only clue was that the
-		// file would not download. Mark the node, then tell the user.
-		if row.NodeID != nil {
-			if serr := h.Store.SetNodeTransferState(ctx, *row.NodeID, model.TransferStateFailed); serr != nil {
-				slog.Warn("staged upload: transfer_state failed-mark",
-					slog.Int64("node", *row.NodeID), slog.String("err", serr.Error()))
-			}
+		if ops.Stopping(ctx) {
+			// Not a failed upload: the server is stopping. The bytes are
+			// still staged, the session still says so, and the job stores
+			// them at the next start; nobody is told it failed.
+			slog.Info("staged upload: the server is stopping; the file is stored at the next start", slog.String("id", row.ID))
+			return terr
 		}
-		code, params := apierr.CodeOf(err)
-		writehook.OnUploadFailed(context.WithoutCancel(ctx), row.StorageID, row.UserID,
-			row.StorageKey, path.Base(row.StorageKey), writehook.OriginManager, err.Error(),
-			map[string]any{"staged": true, "upload_id": row.ID, "reason_code": code, "reason_params": params})
-		return err
+		// The server is not stopping: a job's context that has ended was
+		// ended by a Cancel.
+		return h.uploadFailed(ctx, row, terr, ctx.Err() != nil)
 	}
 	metrics.StagedCommitted.Inc()
 	metrics.StagedInFlight.Dec()
 	return nil
+}
+
+// JobEnded is ops.EndNotice: the queue ended the commit without the transfer
+// saying so (a Cancel while it waited, or once a stop had cut it off). The
+// session went on saying "committing", which nothing else ends: it could not
+// be aborted, its bytes were never swept, and RecoverUnstored leaves a file
+// that has a session alone.
+func (h *StagedUpload) JobEnded(ctx context.Context, op *ops.Op) {
+	cancelled := op.Status == ops.StatusCancelled
+	why := context.Canceled
+	if !cancelled {
+		why = errors.New(op.Error)
+		if op.ErrorCode != "" {
+			why = apierr.New(op.ErrorCode, nil, why)
+		}
+	}
+	for _, id := range op.Sources {
+		row, err := h.Store.GetStagedUpload(ctx, id)
+		if err != nil || row == nil || row.State != model.StagedUploadCommitting {
+			continue
+		}
+		_ = h.uploadFailed(ctx, row, why, cancelled)
+	}
+}
+
+// uploadFailed writes down everywhere that a committed upload was not stored,
+// and tells the person who uploaded it - unless it was cancelled: that is what
+// the person asked for, not a failure to be told or counted. It answers the
+// failure as the op's row keeps it.
+func (h *StagedUpload) uploadFailed(ctx context.Context, row *model.StagedUpload, terr error, cancelled bool) error {
+	// Off the job's context, which a Cancel has ended: these writes are
+	// what says that the upload is over.
+	ctx = context.WithoutCancel(ctx)
+	if !cancelled {
+		metrics.StagedFailed.Inc()
+	}
+	requestID := serverFaultID(nil)
+	err := stagedFailure(terr, requestID)
+	_ = h.Store.UpdateStagedUploadState(ctx, row.ID, model.StagedUploadFailed, apierr.EncodeErr(err))
+	level, what := slog.LevelWarn, "staged upload: transfer failed"
+	if cancelled {
+		level, what = slog.LevelInfo, "staged upload: cancelled before it was stored"
+	}
+	slog.Log(ctx, level, what,
+		slog.String("id", row.ID),
+		slog.String("request_id", requestID),
+		slog.String("path", row.StorageKey),
+		slog.String("err", terr.Error()))
+	// ⚠ Everything below is what makes the failure VISIBLE, and it is the
+	// point of issue #16: the client was answered 202 the moment the last
+	// chunk landed, so by now it has already drawn a finished upload. A
+	// transfer that dies here used to leave exactly one WARN line in the
+	// server log — the node stayed at "staged" (identical to still in
+	// flight), no notification fired, and the user's only clue was that the
+	// file would not download. Mark the node, then tell the user.
+	if row.NodeID != nil {
+		if serr := h.Store.SetNodeTransferState(ctx, *row.NodeID, model.TransferStateFailed); serr != nil {
+			slog.Warn("staged upload: transfer_state failed-mark",
+				slog.Int64("node", *row.NodeID), slog.String("err", serr.Error()))
+		}
+	}
+	if cancelled {
+		return err
+	}
+	code, params := apierr.CodeOf(err)
+	writehook.OnUploadFailed(ctx, row.StorageID, row.UserID,
+		row.StorageKey, path.Base(row.StorageKey), writehook.OriginManager, err.Error(),
+		map[string]any{"staged": true, "upload_id": row.ID, "reason_code": code, "reason_params": params})
+	return err
 }
 
 // stagedFailure is a transfer's failure as the upload's row, its op and the
@@ -1286,6 +1383,11 @@ func (p *partSection) Seek(offset int64, whence int) (int64, error) {
 // ETag would let a client that has the old file revalidate, get a 304 and keep
 // the version it was just told had been replaced. The transfer overwrites it
 // with the backend's own ETag when the bytes land.
+//
+// ⚠ One transaction: the row, its "staged" and the session that holds its
+// bytes are seen together or not at all. Written one after the other, a
+// download in between met the new size over the old bytes (an overwrite), or
+// a staged file no session answered for.
 func (h *StagedUpload) publishStagedNode(ctx context.Context, row *model.StagedUpload, mime string, m *staging.Manifest, digest string) (*model.Node, error) {
 	// The transfer binds the upload's OWN digest to the stored file, read
 	// from its staging; the node's row may say another upload's by then.
@@ -1300,6 +1402,25 @@ func (h *StagedUpload) publishStagedNode(ctx context.Context, row *model.StagedU
 	if m != nil {
 		etag = m.CompositeETag()
 	}
+	var published *model.Node
+	err := h.Store.WithTx(ctx, func(ctx context.Context) error {
+		node, err := h.stagedNode(ctx, row, clean, hash, mime, etag, digest)
+		if err != nil {
+			return err
+		}
+		published = node
+		return h.Store.AttachStagedUploadTarget(ctx, row.ID, node.ID, 0)
+	})
+	if err != nil {
+		return nil, err
+	}
+	h.Manager.indexNode(ctx, published)
+	return published, nil
+}
+
+// stagedNode is the row publishStagedNode writes: the one at the path, or a
+// new one.
+func (h *StagedUpload) stagedNode(ctx context.Context, row *model.StagedUpload, clean, hash, mime, etag, digest string) (*model.Node, error) {
 	if existing, _ := h.Store.GetNodeByPath(ctx, row.StorageID, hash); existing != nil {
 		if err := h.Store.UpdateNodeMeta(db.WithNodeDigest(ctx, digest), existing.ID, row.TotalSize, mime, etag, time.Now()); err != nil {
 			return nil, err
@@ -1307,15 +1428,10 @@ func (h *StagedUpload) publishStagedNode(ctx context.Context, row *model.StagedU
 		if err := h.Store.SetNodeTransferState(ctx, existing.ID, model.TransferStateStaged); err != nil {
 			return nil, err
 		}
-		fresh, err := h.Store.GetNode(ctx, existing.ID)
-		if err != nil {
-			return existing, nil
-		}
-		h.Manager.indexNode(ctx, fresh)
-		return fresh, nil
+		return h.Store.GetNode(ctx, existing.ID)
 	}
 	parentID, _ := h.Manager.lookupDirID(ctx, row.StorageID, path.Dir(clean))
-	n := &model.Node{
+	return h.Store.CreateNode(ctx, &model.Node{
 		StorageID:     row.StorageID,
 		ParentID:      parentID,
 		Name:          path.Base(clean),
@@ -1329,13 +1445,7 @@ func (h *StagedUpload) publishStagedNode(ctx context.Context, row *model.StagedU
 		SHA256:        digest,
 		SyncState:     model.SyncStateSynced,
 		TransferState: model.TransferStateStaged,
-	}
-	created, err := h.Store.CreateNode(ctx, n)
-	if err != nil {
-		return nil, err
-	}
-	h.Manager.indexNode(ctx, created)
-	return created, nil
+	})
 }
 
 // ── sweeper ─────────────────────────────────────────────────────────────────
@@ -1344,6 +1454,8 @@ func (h *StagedUpload) publishStagedNode(ctx context.Context, row *model.StagedU
 // rows that describe it. Returns (rows, orphan directories) removed.
 //
 // `committing` rows are never swept: their bytes are being read right now.
+// Neither is an upload a request is sending to: a slow line may take longer
+// than TTL for one part.
 // `failed` rows are, once they too have been idle for a full TTL — otherwise a
 // permanently failing upload keeps its bytes forever.
 func (h *StagedUpload) Sweep(ctx context.Context) (int, int) {
@@ -1364,7 +1476,7 @@ func (h *StagedUpload) Sweep(ctx context.Context) (int, int) {
 	live := map[string]bool{}
 	removed := 0
 	for _, row := range rows {
-		if row.State == model.StagedUploadCommitting {
+		if row.State == model.StagedUploadCommitting || h.transfers.sending(row.ID) {
 			live[row.ID] = true
 			continue
 		}
@@ -1601,10 +1713,15 @@ func storageRelDir(nodePath string) string {
 // random and there is nothing to gain from confirming that someone else's
 // upload exists.
 func (h *StagedUpload) authorize(w http.ResponseWriter, r *http.Request) (*model.StagedUpload, bool) {
+	return h.authorizeID(w, r, chi.URLParam(r, "id"))
+}
+
+// authorizeID is authorize for an upload the address does not name: the one a
+// request has just begun (upload_resumable.go).
+func (h *StagedUpload) authorizeID(w http.ResponseWriter, r *http.Request, id string) (*model.StagedUpload, bool) {
 	if !h.enabled(w) {
 		return nil, false
 	}
-	id := chi.URLParam(r, "id")
 	if !staging.ValidID(id) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "upload not found"})
 		return nil, false
@@ -1958,7 +2075,11 @@ func (h *StagedUpload) writeStagingErr(w http.ResponseWriter, r *http.Request, e
 	case errors.Is(err, staging.ErrIncomplete):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 	case errors.Is(err, staging.ErrNoDiskSpace):
-		writeJSON(w, http.StatusInsufficientStorage, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInsufficientStorage, map[string]string{"error": err.Error(), "code": "NO_DISK_SPACE"})
+	case errors.Is(err, staging.ErrDiskWrite):
+		// The rest of the error names the server's disk: for the log.
+		slog.Error("staged upload: the staging disk did not take a part", slog.String("err", err.Error()))
+		writeJSON(w, http.StatusInsufficientStorage, map[string]string{"error": "the server could not write the upload to its disk", "code": "NO_DISK_SPACE"})
 	default:
 		writeInternal(w, r, "writeStagingErr", err)
 	}

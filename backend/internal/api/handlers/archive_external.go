@@ -52,6 +52,8 @@ func archiveErrorCode(err error) (int, string) {
 		return http.StatusBadRequest, "PASSWORD_CHARSET"
 	case errors.Is(err, errArchiveSnapshotRefused):
 		return http.StatusServiceUnavailable, "SNAPSHOT_FAILED"
+	case errors.Is(err, errPlaintextIntoEncrypted):
+		return http.StatusConflict, "E2E_PLAINTEXT_REFUSED"
 	case errors.Is(err, archivecli.ErrUnavailable):
 		return http.StatusServiceUnavailable, "PROVIDER_UNAVAILABLE"
 	default:
@@ -69,6 +71,7 @@ func writeArchiveProviderError(w http.ResponseWriter, err error) {
 		"ARCHIVE_LIMIT_EXCEEDED":  "archive exceeds the configured limits",
 		"PASSWORD_CHARSET":        "this archive format cannot use that password",
 		"SNAPSHOT_FAILED":         errArchiveSnapshotRefused.Error(),
+		"E2E_PLAINTEXT_REFUSED":   errPlaintextIntoEncrypted.Error(),
 		"PROVIDER_UNAVAILABLE":    "archive provider is unavailable",
 		"ARCHIVE_PROVIDER_FAILED": "archive provider failed",
 	}[code]
@@ -254,7 +257,7 @@ func (a *Archive) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	destStorageID, destRel, err := a.resolveStorage(r.Context(), req.StorageID, req.Dest)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeArchiveStorageRefusal(w, err)
 		return
 	}
 	if !ownsStorage(w, r, destStorageID, "storage") {
@@ -277,6 +280,10 @@ func (a *Archive) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if refuseUnavailableID(w, r, a.Store, destStorageID, destRel) {
+		return
+	}
+	// The archive is a new plaintext file where it lands.
+	if refusePlaintextInto(w, r, a.Store, a.StorageResolver, destStorageID, path.Dir(destRel)) {
 		return
 	}
 	destDriver, err := a.StorageResolver(destStorageID)
@@ -379,6 +386,7 @@ func (a *Archive) Create(w http.ResponseWriter, r *http.Request) {
 	if a.Ops != nil {
 		jobReq := req
 		jobMembers := append([]archiveMember(nil), members...)
+		consent := plaintextConsented(r.Context())
 		var actor *model.User
 		if current := auth.UserFrom(r.Context()); current != nil {
 			copy := *current
@@ -389,6 +397,7 @@ func (a *Archive) Create(w http.ResponseWriter, r *http.Request) {
 				if actor != nil {
 					ctx = auth.WithUser(ctx, actor)
 				}
+				ctx = withPlaintextConsent(ctx, consent)
 				_, err := a.createArchive(ctx, jobReq, format, destStorageID, destRel, jobMembers, progress)
 				return err
 			})
@@ -438,12 +447,19 @@ func (a *Archive) createArchive(ctx context.Context, req archiveCreateRequest, f
 	// run minutes later, behind other operations, and a rule can change in
 	// between. Each member is asked again (memberRule) as the account that
 	// asked, and one it refuses now is left out - before it is named, so it
-	// takes no name from a member that is packed.
+	// takes no name from a member that is packed. So is a member whose storage
+	// has left the account's tenant since (accountReaches).
 	rule := newMemberRule(a.ACL, a.Store)
+	reaches := map[int64]bool{}
 	kept := 0
 	namer := newMemberNamer()
 	for _, member := range members {
-		if !rule.allows(ctx, member.StorageID, member.Path) {
+		reach, asked := reaches[member.StorageID]
+		if !asked {
+			reach = a.accountReaches(ctx, member.StorageID)
+			reaches[member.StorageID] = reach
+		}
+		if !reach || !rule.allows(ctx, member.StorageID, member.Path) {
 			staged += member.Size + 1
 			continue
 		}
@@ -527,6 +543,10 @@ func (a *Archive) createArchive(ctx context.Context, req archiveCreateRequest, f
 	}
 	if storage.Exists(ctx, destDriver, destRel) {
 		return nil, fmt.Errorf("an item named %s already exists; choose another name or remove it first", path.Base(destRel))
+	}
+	// The folder may have been encrypted while the job waited or packed.
+	if err := plaintextWriteErr(ctx, a.Store, a.StorageResolver, destStorageID, path.Dir(destRel)); err != nil {
+		return nil, err
 	}
 	f, err := os.Open(output)
 	if err != nil {

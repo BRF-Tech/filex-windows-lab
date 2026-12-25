@@ -159,6 +159,7 @@ func (Driver) NewStore(sqlDB *sql.DB) db.Store {
 	s.FolderLookSQL = &db.FolderLookSQL{Pool: sqlDB, Placeholders: db.DollarPlaceholders}
 	// An app's setup record (00138); times are unix seconds.
 	s.AppSetupSQL = &db.AppSetupSQL{Pool: sqlDB, Placeholders: db.DollarPlaceholders}
+	s.AppTenantSQL = &db.AppTenantSQL{Pool: sqlDB, Placeholders: db.DollarPlaceholders}
 	// An app's per-file records follow their file (task #425), the same way.
 	s.AppStateSQL = &db.AppStateSQL{Pool: sqlDB, Placeholders: db.DollarPlaceholders, Key: "key", Time: db.PlainTime}
 	// Uploaders and their deletion links (00136), the same way; times are
@@ -225,6 +226,7 @@ type Store struct {
 	*db.MCPOAuthSQL
 	// An app's setup record (internal/db app_setup_sql.go, migration 00138).
 	*db.AppSetupSQL
+	*db.AppTenantSQL
 	// The moves of an app's per-file records (internal/db
 	// app_state_move_sql.go, task #425).
 	*db.AppStateSQL
@@ -3302,7 +3304,8 @@ func (s *Store) DeleteNodeVersion(ctx context.Context, id int64) error {
 }
 
 // DeleteOldNodeVersions deletes all but the newest `keep` versions for a node.
-// Returns the rows that were removed.
+// Returns the rows that were removed, and with an error only those: the caller
+// deletes their storage objects, and a row that stayed needs its own.
 func (s *Store) DeleteOldNodeVersions(ctx context.Context, nodeID int64, keep int) ([]*model.NodeVersion, error) {
 	if keep < 0 {
 		keep = 0
@@ -3328,9 +3331,9 @@ func (s *Store) DeleteOldNodeVersions(ctx context.Context, nodeID int64, keep in
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for _, v := range doomed {
+	for i, v := range doomed {
 		if _, err := s.conn(ctx).ExecContext(ctx, `DELETE FROM node_versions WHERE id=$1`, v.ID); err != nil {
-			return doomed, err
+			return doomed[:i], err
 		}
 	}
 	return doomed, nil
@@ -5134,6 +5137,9 @@ func (s *Store) DeleteAppPlugin(ctx context.Context, id int64) error {
 		`DELETE FROM app_plugin_locks WHERE plugin_id=$1`,
 		`DELETE FROM app_plugin_overrides WHERE plugin_id=$1`,
 		`DELETE FROM app_plugin_settings WHERE plugin_id=$1`,
+		`DELETE FROM app_plugin_tenant_settings WHERE plugin_id=$1`,
+		`DELETE FROM app_plugin_setting_locks WHERE plugin_id=$1`,
+		`DELETE FROM app_plugin_tenants WHERE plugin_id=$1`,
 		`DELETE FROM app_plugins WHERE id=$1`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, id); err != nil {

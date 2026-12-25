@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path"
 	"sort"
@@ -1011,14 +1012,7 @@ func (h *Manager) respondIndex(w http.ResponseWriter, r *http.Request, s *model.
 	   (e2e:true) and, when the listed dir sits inside an encrypted subtree,
 	   tell the client where the marker lives (e2e_root) so it can show the
 	   lock screen + fetch the marker. Server stays crypto-blind. */
-	h.annotateE2e(r.Context(), s, rel, files, resp)
-	/* cold-cache: a freshly-created encrypted folder (marker uploaded seconds
-	   ago, sync not yet run) must still present its lock screen. The marker
-	   object is right there in the driver listing, so flag directly. */
-	if e2eMarkerAmong(objs) {
-		resp["e2e"] = true
-		resp["e2e_root"] = joinAdapterPath(s.Name, strings.Trim(rel, "/"))
-	}
+	h.annotateE2e(r.Context(), s, rel, files, objs, resp)
 	annotateVaults(set, s.Name, rel, files, resp)
 	stampListingEncrypted(files, resp)
 	/* /wiring:e2 */
@@ -1052,7 +1046,7 @@ func annotateVaults(set *acl.Set, storageName, rel string, files []map[string]an
 }
 
 /* wiring:e2 — listing-level encrypted-folder annotations (see vfIndex). */
-func (h *Manager) annotateE2e(ctx context.Context, s *model.Storage, rel string, files []map[string]any, resp map[string]any) {
+func (h *Manager) annotateE2e(ctx context.Context, s *model.Storage, rel string, files []map[string]any, objs []storage.Object, resp map[string]any) {
 	// Dir rows: one indexed marker lookup per subdirectory. Realistic dir
 	// counts keep this cheap (same N+1 budget as the thumbnail hydration
 	// above); the lookup is a PK-style path_hash hit.
@@ -1070,8 +1064,37 @@ func (h *Manager) annotateE2e(ctx context.Context, s *model.Storage, rel string,
 		}
 	}
 	// Current dir: inside (or at the root of) an encrypted subtree?
-	if root, ok := e2e.FindRoot(ctx, h.Store, s.ID, rel); ok {
-		resp["e2e"] = root == strings.Trim(rel, "/")
+	//
+	// ⚠ The catalogue's "no" is taken only for a folder it vouches for: on a
+	// lazy storage `Secret/sub` can be catalogued and `Secret`, never opened,
+	// not. Every other folder on the way up is looked at on the storage. A
+	// client decides by this listing whether what it uploads here is encrypted
+	// first, so what nobody could say is said (`e2e_unknown`), never left out.
+	here := strings.Trim(rel, "/")
+	ask := askStorage(ctx, h.StorageResolver, s.ID)
+	look := func(dir string) (bool, error) {
+		switch {
+		case ask == nil:
+			return false, nil
+		case objs != nil && dir == here:
+			return false, nil // its listing came from the storage (below)
+		case objs == nil && h.vouchesFor(s, dir):
+			return false, nil
+		}
+		return ask(dir)
+	}
+	root, ok, err := here, true, error(nil)
+	// The key file is right there in the driver's listing, whether the
+	// catalogue has met it yet or not (uploaded seconds ago, not yet synced).
+	if !e2eMarkerAmong(objs) {
+		root, ok, err = e2e.FindRootAsking(ctx, h.Store, s.ID, rel, look)
+	}
+	if err != nil {
+		slog.Warn("listing: encrypted folder lookup", slog.Int64("storage", s.ID), slog.String("err", err.Error()))
+		resp["e2e_unknown"] = true
+	}
+	if ok {
+		resp["e2e"] = root == here
 		resp["e2e_root"] = joinAdapterPath(s.Name, root)
 	}
 }
@@ -1127,6 +1150,9 @@ func (h *Manager) vfIndexFromDriver(w http.ResponseWriter, r *http.Request, s *m
 		}
 	}
 	files := projectDriverObjects(s.Name, clean, objs, dirsOnly, set)
+	if objs == nil {
+		objs = []storage.Object{} // read from the driver, and empty
+	}
 	h.respondIndex(w, r, s, clean, clean, storageNames, dirsOnly, set, files, objs)
 	return true
 }
@@ -1192,6 +1218,9 @@ func projectDriverObjects(adapter, dir string, objs []storage.Object, dirsOnly b
 			if st := o.Metadata[storage.MetaLinkState]; st != "" {
 				entry["link_state"] = st
 			}
+		}
+		if why := o.Unanswered(); why != "" {
+			unavailableFields(entry, &model.Node{Unavailable: true, UnavailableReason: why})
 		}
 		out = append(out, entry)
 	}
@@ -1425,20 +1454,14 @@ func (h *Manager) vfSearch(w http.ResponseWriter, r *http.Request, s *model.Stor
 	// cross-storage, so resolve a per-storage ACL set (cached) and test
 	// each hit against its own storage's grants.
 	if h.ACL != nil {
-		user := auth.UserFrom(r.Context())
-		cache := map[int64]*acl.Set{}
+		rights, err := loadHitRights(r.Context(), h.Store, h.ACL, auth.UserFrom(r.Context()), nodes, s)
+		if err != nil {
+			writeInternal(w, r, "vfSearch", err)
+			return
+		}
 		filtered := nodes[:0]
 		for _, n := range nodes {
-			set, ok := cache[n.StorageID]
-			if !ok {
-				st := s
-				if n.StorageID != s.ID {
-					st, _ = h.Store.GetStorage(r.Context(), n.StorageID)
-				}
-				set, _ = h.ACL.LoadSet(r.Context(), user, st)
-				cache[n.StorageID] = set
-			}
-			if set == nil || set.CanSee(n.Path) {
+			if rights.sees(n) {
 				filtered = append(filtered, n)
 			}
 		}
@@ -1446,7 +1469,7 @@ func (h *Manager) vfSearch(w http.ResponseWriter, r *http.Request, s *model.Stor
 		// A folder hit kept only on the way to a grant says the size and date
 		// of what the caller can open below it (openable_sizes.go, GitHub
 		// #149).
-		scopeNodes(r.Context(), h.ACL, func(id int64) *acl.Set { return cache[id] }, nodes)
+		scopeNodes(r.Context(), h.ACL, rights.of, nodes)
 	}
 
 	// Hydrate thumb metadata so search results carry the same
