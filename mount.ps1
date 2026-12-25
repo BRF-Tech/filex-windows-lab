@@ -86,6 +86,13 @@ function Holds([string]$name, [string]$text) { try { (OnServer $name) -ceq $text
 function Copies([string]$doc) {
   @(Get-ChildItem $at -File -Filter ('{0} (conflict *{1}' -f [IO.Path]::GetFileNameWithoutExtension($doc), [IO.Path]::GetExtension($doc)))
 }
+# The renames the server was asked for since $from, by their answer.
+function Renames([int]$from = 0) {
+  $f = [IO.File]::Open((Join-Path $Out 'serve.stderr'), 'Open', 'Read', 'ReadWrite, Delete')
+  try { $log = [IO.StreamReader]::new($f).ReadToEnd() } finally { $f.Dispose() }
+  $all = @([regex]::Matches($log, '(?m)^(?=.*action=rename).*? status=(\d+)') | ForEach-Object { $_.Groups[1].Value })
+  @($all | Select-Object -Skip $from)
+}
 function Temporaries { @(Get-ChildItem $at -File | Where-Object { $_.Name -match '\.(tmp|new|bak)$' -or $_.Name -like '*~RF*' } | ForEach-Object Name) }
 # A document both drives have read; R: has saved it since when $theirs is given.
 function Shared([string]$doc, [string]$first, [string]$theirs) {
@@ -476,6 +483,49 @@ try {
         Say '      KNOWN LIMIT the save is a new document; the old one and its history are in the trash'
       }
       Remove-Item (Join-Path $store '.filex-trash') -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+  # Who refuses a rename onto a taken name: WinFsp, before the mount hears of it,
+  # or the server. The mount is not told whether the program allowed a replacement.
+  foreach ($way in 'File.Move', 'cmd ren', 'cmd move /-y', 'File.Move, the document open', 'File.Move, may replace', 'File.Move, the name taken a moment ago') {
+    Check "who refuses a rename: $way" {
+      $asked = 0; $told = 0; $kept = 0; $how = @{}
+      foreach ($n in 1..10) {
+        $doc = "taken$n.docx"; $new = "fresh$n.docx"; $h = $null
+        [IO.File]::WriteAllText("$S\$new", $mine)
+        WaitUntil 'the new file' { Holds $new $mine }
+        if ($way -like '*a moment ago') {
+          # S: has just said that there is no such name.
+          if ([IO.File]::Exists("$S\$doc")) { throw 'the name is there too early' }
+          [IO.File]::WriteAllText("$R\$doc", $theirs)
+          WaitUntil 'the document' { Holds $doc $theirs }
+        } else {
+          [IO.File]::WriteAllText("$S\$doc", $theirs)
+          WaitUntil 'the document' { Holds $doc $theirs }
+          Same 'the document on S:' ([IO.File]::ReadAllText("$S\$doc")) $theirs
+        }
+        if ($way -like '*open') { $h = [IO.File]::Open("$S\$doc", 'Open', 'Read', 'ReadWrite, Delete') }
+        $before = @(Renames).Count
+        $said = 'no error'
+        try {
+          switch -wildcard ($way) {
+            'cmd ren' { $o = cmd /c "ren $S\$new $doc 2>&1"; if ($LASTEXITCODE) { $said = "$o" } }
+            'cmd move*' { $o = cmd /c "echo n| move /-y $S\$new $S\$doc 2>&1"; if ($LASTEXITCODE) { $said = "$o" } }
+            '*may replace' { [IO.File]::Move("$S\$new", "$S\$doc", $true) }
+            default { [IO.File]::Move("$S\$new", "$S\$doc") }
+          }
+        } catch { $e = $_.Exception.InnerException; $said = '{0} 0x{1:X8}' -f $e.GetType().Name, $e.HResult }
+        finally { if ($h) { $h.Dispose() } }
+        Start-Sleep -Milliseconds 400
+        $got = @(Renames $before)
+        $asked += $got.Count
+        if ($said -ne 'no error') { $told++ }
+        $k = "$said, server: $(if ($got) { $got -join '+' } else { 'not asked' })"; $how[$k] = 1 + $how[$k]
+        if ((OnServer $doc) -ceq $theirs -and (Test-Path (Join-Path $at $new)) -and (OnServer $new) -ceq $mine) { $kept++ }
+      }
+      Say "      ${way}: the server was asked $asked times in 10, an error $told times, both files kept $kept times"
+      foreach ($k in $how.Keys) { Say "        $($how[$k]) x $k" }
+      Same 'both files kept' $kept 10
     }
   }
   Check 'a file of 150 MB reads whole, and again from the cache' {
