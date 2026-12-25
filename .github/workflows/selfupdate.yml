@@ -1,0 +1,56 @@
+# Does Windows let filex's self-update replace the running program (GitHub
+# BRF-Tech/filex#204)? The tests of internal/update with the fix of pull
+# request #205, then the same tests without it, which have to fail.
+name: self-update
+on:
+  push:
+    branches: [selfupdate]
+permissions:
+  contents: read
+env:
+  CGO_ENABLED: "0"
+jobs:
+  update:
+    name: internal/update, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: lab
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: BRF-Tech/filex
+          ref: v0.74.2
+          path: filex
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: filex/backend/go.mod
+          cache-dependency-path: filex/backend/go.sum
+      - name: the fix
+        shell: bash
+        run: |
+          git -C filex config core.autocrlf false
+          git -C filex apply --ignore-whitespace ../lab/fix.patch
+          git -C filex status --short
+      - name: with the fix
+        shell: bash
+        working-directory: filex/backend
+        run: |
+          set -euo pipefail
+          go test -count=1 -v ./internal/update/ | tee "$RUNNER_TEMP/update-test.log"
+          grep -q -- '^--- PASS: TestReplaceBinaryOverARunningProgram ' "$RUNNER_TEMP/update-test.log"
+      - name: without it (a plain rename) the same test is red
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: filex/backend
+        run: |
+          set -uo pipefail
+          sed -i 's/if goos != "windows" {/if true { \/\/ without the fix/' internal/update/apply.go
+          grep -n 'without the fix' internal/update/apply.go || exit 1
+          go test -count=1 -v -run 'TestReplaceBinary' ./internal/update/ | tee "$RUNNER_TEMP/red.log"
+          grep -q -- '^--- FAIL: TestReplaceBinaryOverARunningProgram ' "$RUNNER_TEMP/red.log" && grep -q 'Access is denied' "$RUNNER_TEMP/red.log"

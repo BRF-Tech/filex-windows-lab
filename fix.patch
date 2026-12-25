@@ -1,0 +1,190 @@
+diff --git a/backend/internal/update/apply.go b/backend/internal/update/apply.go
+index c153a28e8..7d1f9e9d6 100644
+--- a/backend/internal/update/apply.go
++++ b/backend/internal/update/apply.go
+@@ -108,7 +108,7 @@ func (s *Service) Apply(ctx context.Context, target Release) error {
+ 	if err := copyFile(exePath, backup); err != nil {
+ 		slog.Warn("could not keep a backup of the current binary", "err", err)
+ 	}
+-	if err := os.Rename(tmp, exePath); err != nil {
++	if err := replaceBinary(tmp, exePath, s.cfg.CurrentVersion, runtime.GOOS); err != nil {
+ 		s.recordApplyError(err)
+ 		return fmt.Errorf("cannot replace binary (restore from %s if needed): %w", backup, err)
+ 	}
+@@ -287,6 +287,33 @@ func smokeTest(ctx context.Context, path, wantVersion string) error {
+ 	return nil
+ }
+ 
++// replaceBinary moves the staged binary into the running one's place. Windows
++// refuses to rename over a running executable but lets it be renamed, so there
++// the running one is moved aside first, and put back if the new one cannot take
++// its place.
++func replaceBinary(staged, exePath, currentVersion, goos string) error {
++	if goos != "windows" {
++		return os.Rename(staged, exePath)
++	}
++	// Left by earlier updates. One that is still running cannot be removed yet.
++	// Listed by name and not by a pattern: a folder may be called "tools [x]".
++	dir, prefix := filepath.Dir(exePath), filepath.Base(exePath)+".old-"
++	entries, _ := os.ReadDir(dir)
++	for _, e := range entries {
++		if strings.HasPrefix(e.Name(), prefix) {
++			_ = os.Remove(filepath.Join(dir, e.Name()))
++		}
++	}
++	old := exePath + ".old-" + currentVersion
++	if err := os.Rename(exePath, old); err != nil {
++		return err
++	}
++	if err := os.Rename(staged, exePath); err != nil {
++		return errors.Join(err, os.Rename(old, exePath))
++	}
++	return nil
++}
++
+ func copyFile(src, dst string) error {
+ 	b, err := os.ReadFile(src)
+ 	if err != nil {
+diff --git a/backend/internal/update/replace_test.go b/backend/internal/update/replace_test.go
+new file mode 100644
+index 000000000..f82e5b264
+--- /dev/null
++++ b/backend/internal/update/replace_test.go
+@@ -0,0 +1,58 @@
++package update
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestReplaceBinary(t *testing.T) {
++	for _, goos := range []string{"linux", "windows"} {
++		t.Run(goos, func(t *testing.T) {
++			dir := t.TempDir()
++			exe := filepath.Join(dir, "filex")
++			staged := filepath.Join(dir, ".filex-update-v2")
++			require.NoError(t, os.WriteFile(exe, []byte("old"), 0o755))
++			require.NoError(t, os.WriteFile(staged, []byte("new"), 0o755))
++
++			require.NoError(t, replaceBinary(staged, exe, "1", goos))
++
++			got, err := os.ReadFile(exe)
++			require.NoError(t, err)
++			assert.Equal(t, "new", string(got))
++			if goos == "windows" {
++				aside, err := os.ReadFile(exe + ".old-1")
++				require.NoError(t, err)
++				assert.Equal(t, "old", string(aside))
++			}
++		})
++	}
++}
++
++func TestReplaceBinaryOnWindowsPutsTheOldOneBack(t *testing.T) {
++	dir := t.TempDir()
++	exe := filepath.Join(dir, "filex.exe")
++	require.NoError(t, os.WriteFile(exe, []byte("old"), 0o755))
++
++	require.Error(t, replaceBinary(filepath.Join(dir, "missing"), exe, "1", "windows"))
++
++	got, err := os.ReadFile(exe)
++	require.NoError(t, err)
++	assert.Equal(t, "old", string(got))
++}
++
++func TestReplaceBinaryOnWindowsRemovesEarlierLeftovers(t *testing.T) {
++	dir := t.TempDir()
++	exe := filepath.Join(dir, "filex.exe")
++	staged := filepath.Join(dir, "staged")
++	require.NoError(t, os.WriteFile(exe, []byte("old"), 0o755))
++	require.NoError(t, os.WriteFile(staged, []byte("new"), 0o755))
++	require.NoError(t, os.WriteFile(exe+".old-0", []byte("older"), 0o755))
++
++	require.NoError(t, replaceBinary(staged, exe, "1", "windows"))
++
++	assert.NoFileExists(t, exe+".old-0")
++}
+diff --git a/backend/internal/update/replace_windows_test.go b/backend/internal/update/replace_windows_test.go
+new file mode 100644
+index 000000000..7517b11fd
+--- /dev/null
++++ b/backend/internal/update/replace_windows_test.go
+@@ -0,0 +1,73 @@
++package update
++
++import (
++	"bufio"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// TestHelperRunningBinary is not a test: it is the program the test below
++// replaces while it runs. It says so and waits for its input to close.
++func TestHelperRunningBinary(t *testing.T) {
++	if os.Getenv("FILEX_TEST_RUNNING_BINARY") != "1" {
++		t.Skip("only runs as the child of TestReplaceBinaryOverARunningProgram")
++	}
++	fmt.Println("running")
++	_, _ = io.Copy(io.Discard, os.Stdin)
++}
++
++// The other tests move plain files, which Windows never refused. This one has
++// a program running from the path, as `filex self-update` does (issue #204).
++// The folder's name holds characters a file pattern would read as a pattern.
++func TestReplaceBinaryOverARunningProgram(t *testing.T) {
++	self, err := os.Executable()
++	require.NoError(t, err)
++	dir := filepath.Join(t.TempDir(), "tools [x]")
++	require.NoError(t, os.Mkdir(dir, 0o755))
++	exe := filepath.Join(dir, "filex.exe")
++	require.NoError(t, copyFile(self, exe))
++
++	cmd := exec.Command(exe, "-test.run=^TestHelperRunningBinary$")
++	cmd.Env = append(os.Environ(), "FILEX_TEST_RUNNING_BINARY=1")
++	stdin, err := cmd.StdinPipe()
++	require.NoError(t, err)
++	stdout, err := cmd.StdoutPipe()
++	require.NoError(t, err)
++	require.NoError(t, cmd.Start())
++	stopped := false
++	stop := func() {
++		if !stopped {
++			stopped = true
++			_ = stdin.Close()
++			_ = cmd.Wait()
++		}
++	}
++	defer stop()
++	line, err := bufio.NewReader(stdout).ReadString('\n')
++	require.NoError(t, err)
++	require.Contains(t, line, "running")
++
++	staged := filepath.Join(dir, "staged")
++	require.NoError(t, os.WriteFile(staged, []byte("new"), 0o755))
++	require.Error(t, os.Rename(staged, exe), "Windows is expected to refuse this; without that the test proves nothing")
++
++	require.NoError(t, replaceBinary(staged, exe, "1", runtime.GOOS))
++	got, err := os.ReadFile(exe)
++	require.NoError(t, err)
++	assert.Equal(t, "new", string(got))
++	assert.FileExists(t, exe+".old-1")
++
++	// The next update, with the program gone, clears what this one left.
++	stop()
++	require.NoError(t, os.WriteFile(staged, []byte("newer"), 0o755))
++	require.NoError(t, replaceBinary(staged, exe, "2", runtime.GOOS))
++	assert.NoFileExists(t, exe+".old-1")
++}
