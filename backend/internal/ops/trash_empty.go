@@ -183,7 +183,7 @@ func (s *Service) SubmitTrashEmpty(ctx context.Context, req TrashEmptyRequest) (
 	}
 	params := trashParams{days: req.OlderThanDays, reach: req.Reach}
 	srcJSON, _ := json.Marshal(params.encode())
-	id, err := s.insertOp(ctx, OpTrashEmpty, req.StorageID, req.StorageID, string(srcJSON), req.Tenant, 0)
+	id, err := s.insertOp(ctx, "", OpTrashEmpty, req.StorageID, req.StorageID, string(srcJSON), req.Tenant, 0)
 	if err != nil {
 		return nil, fmt.Errorf("ops: insert: %w", err)
 	}
@@ -195,7 +195,10 @@ func (s *Service) SubmitTrashEmpty(ctx context.Context, req TrashEmptyRequest) (
 	// on what "in the trash" meant.
 	n, b, err := s.trashEmptier.Tally(ctx, trashJob(op))
 	if err != nil {
-		s.fail(context.WithoutCancel(ctx), op, err.Error())
+		// The row waits still, which settle does not end.
+		_, _ = s.db.ExecContext(context.WithoutCancel(ctx), s.q(
+			`UPDATE pending_ops SET status=?, error=?, finished_at=CURRENT_TIMESTAMP, failed=total WHERE id=? AND status=?`),
+			StatusFailed, err.Error(), id, StatusPending)
 		return nil, err
 	}
 	if _, err := s.db.ExecContext(ctx, s.q(`UPDATE pending_ops SET total=? WHERE id=?`), n, id); err != nil {
@@ -242,31 +245,21 @@ func (s *Service) runTrashEmpty(ctx, life context.Context, op *Op, ch *cancelHan
 	baseDone, baseFailed := op.Done, op.Failed
 	wctx := context.WithoutCancel(ctx)
 	gate := &progressGate{every: time.Second, now: time.Now}
-	started := func() bool {
-		res, err := s.db.ExecContext(wctx, s.q(
-			`UPDATE pending_ops SET status=?, started_at=CURRENT_TIMESTAMP WHERE id=? AND status=?`),
-			StatusRunning, op.ID, StatusPending)
-		if err != nil {
-			return false
-		}
-		n, _ := res.RowsAffected()
-		return n > 0
-	}
+	started := func() bool { return s.claimOwn(wctx, op, ch) }
 	res, err := s.trashEmptier.RunEmpty(ctx, trashJob(op), started, func(r trash.PurgeResult) {
 		lp.done.Store(r.Bytes)
 		gate.maybe(func() {
-			_, _ = s.db.ExecContext(wctx, s.q(`UPDATE pending_ops SET done=?, failed=? WHERE id=?`),
-				baseDone+r.Scanned, baseFailed+r.Failed, op.ID)
+			s.note(wctx, op, `done=?, failed=?`+progressed, baseDone+r.Scanned, baseFailed+r.Failed)
 		})
 	})
 	if errors.Is(err, trash.ErrNotStarted) {
 		return // withdrawn while it waited; Cancel already wrote the row
 	}
 	done, failed := baseDone+res.Scanned, baseFailed+res.Failed
-	if err != nil && !ch.cancelled.Load() && life.Err() != nil {
-		// The server is stopping. The row stays as it is — requeued at the
-		// next boot, where the run carries on from what is left.
-		_, _ = s.db.ExecContext(wctx, s.q(`UPDATE pending_ops SET done=?, failed=? WHERE id=?`), done, failed, op.ID)
+	if err != nil && (life.Err() != nil || op.hold.isLost()) && s.leave(op.ID, ch) {
+		// The server is stopping. The row stays as it is — taken up by
+		// the next start, where the run carries on from what is left.
+		s.note(wctx, op, `done=?, failed=?`, done, failed)
 		return
 	}
 	status, msg := StatusOK, ""
@@ -288,13 +281,11 @@ func (s *Service) runTrashEmpty(ctx, life context.Context, op *Op, ch *cancelHan
 		slog.Int("scanned", done),
 		slog.Int("failed", failed),
 		slog.Int64("bytes", res.Bytes))
-	_, _ = s.db.ExecContext(wctx, s.q(
-		`UPDATE pending_ops SET status=?, error=?, done=?, failed=?, finished_at=CURRENT_TIMESTAMP WHERE id=?`),
-		status, msg, done, failed, op.ID)
+	s.settle(op, `status=?, error=?, done=?, failed=?, finished_at=CURRENT_TIMESTAMP`, status, msg, done, failed)
 }
 
 // resumeTrashEmpties starts every OpTrashEmpty row a previous process left
-// behind (Migrate put them back to pending).
+// behind (reclaim put them back to pending).
 func (s *Service) resumeTrashEmpties(ctx context.Context) {
 	if s.trashEmptier == nil {
 		return
@@ -364,14 +355,13 @@ func (s *Service) lifeCtx() context.Context {
 	return s.life
 }
 
-// stopBackground ends the background runs and waits for them; the rows stay
-// as they are, for the next boot to resume.
-func (s *Service) stopBackground() {
+// endLife ends the background runs; the rows stay as they are, for the next
+// boot to resume.
+func (s *Service) endLife() {
 	s.lifeMu.Lock()
 	if s.lifeCancel != nil {
 		s.lifeCancel()
 	}
 	s.life, s.lifeCancel = nil, nil
 	s.lifeMu.Unlock()
-	s.bg.Wait()
 }

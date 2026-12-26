@@ -419,6 +419,10 @@ func (h *Manager) SaveDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "insufficient permission"})
 		return
 	}
+	// The folder may have been encrypted since the draft was made.
+	if refusePlaintextInto(w, r, h.Store, h.uploadAsk(ctx, st), st.ID, targetDir) {
+		return
+	}
 	name := d.TargetName
 	if as := strings.TrimSpace(body.As); as != "" {
 		clean, ok := sanitizeUploadName(as)
@@ -506,6 +510,12 @@ func (h *Manager) SaveDraft(w http.ResponseWriter, r *http.Request) {
 	// file that landed on it while the save waited is never replaced
 	// (sec055).
 	sy := protocolsync.New(h.Store, h.Index, nil, writehook.OriginManager)
+	named, err := writehook.Onto(waitCtx, writehook.NameWait, st.ID, want, src)
+	if err != nil {
+		writeDriverErr(w, r, "save", err)
+		return
+	}
+	defer named()
 	if err := rowgate.ChangeCtx(waitCtx, st.ID,
 		func() error {
 			again, aerr := destinationTaken(ctx, h.Store, drv, st.ID, "", want)
@@ -619,12 +629,18 @@ func (h *Manager) DiscardDraft(w http.ResponseWriter, r *http.Request) {
 // is waited for on wait (the request's context: a client gone by then
 // discards nothing); the draft is changed on ctx.
 func (h *Manager) discardDraftGated(wait, ctx context.Context, st *model.Storage, drv storage.Driver, d *model.Draft, rel string) (trash.Outcome, error) {
+	named, err := writehook.Names(wait, writehook.NameWait, st.ID, rel)
+	if err != nil {
+		return trash.Outcome{}, err
+	}
+	defer named()
 	release, err := rowgate.MoveCtx(wait, st.ID)
 	if err != nil {
 		return trash.Outcome{}, err
 	}
 	defer release()
 	out, terr := trash.Put(ctx, drv, rel)
+	h.syncer().Left(ctx, st, out.Left)
 	switch {
 	case terr == nil && out.Trashed:
 		protocolsync.New(h.Store, h.Index, nil, writehook.OriginManager).Trash(ctx, st, rel, out.Key)

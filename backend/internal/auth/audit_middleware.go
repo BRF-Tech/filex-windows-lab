@@ -176,6 +176,7 @@ func shouldAudit(r *http.Request) bool {
 			strings.HasPrefix(p, "/api/files/permissions"),
 			strings.HasPrefix(p, "/api/files/manager"),
 			strings.HasPrefix(p, "/api/files/versions"),
+			strings.HasPrefix(p, "/api/files/imports"),
 			strings.HasPrefix(p, "/api/files/archive/extract"),
 			strings.HasPrefix(p, "/api/files/archive/create"),
 			strings.HasPrefix(p, "/api/files/archive/add"):
@@ -395,6 +396,12 @@ func ActionForPath(method, p, id, name string) (string, string, string) {
 	// the before and after).
 	case method == http.MethodPut && strings.HasPrefix(p, "/api/admin/app-plugins/") && strings.HasSuffix(p, "/share-links"):
 		return "app_plugin.share_links", "app_plugin", id
+	// Whether an app may run in a tenant, and the settings no tenant changes
+	// (handlers/tenant_apps.go sets the tenant and the value).
+	case method == http.MethodPut && strings.HasPrefix(p, "/api/admin/app-plugins/") && strings.Contains(p, "/tenants/"):
+		return "app_plugin.tenant_set", "app_plugin", id
+	case method == http.MethodPut && strings.HasPrefix(p, "/api/admin/app-plugins/") && strings.HasSuffix(p, "/setting-locks"):
+		return "app_plugin.setting_locks", "app_plugin", id
 	// A file an administrator adds to an app or takes away (handlers/
 	// app_plugins_extras.go sets the path, and an added file's size and
 	// sha256). Before the generic fallback, which would call a removed
@@ -424,6 +431,12 @@ func ActionForPath(method, p, id, name string) (string, string, string) {
 	// ── self-service ──
 	case method == http.MethodPatch && p == "/api/auth/profile":
 		return "profile.update", "profile", ""
+	case method == http.MethodPost && p == "/api/auth/profile/email/verify":
+		return "profile.email_link", "profile", ""
+	case method == http.MethodPost && p == "/api/auth/profile/email/confirm":
+		return "profile.email_confirm", "profile", ""
+	case method == http.MethodDelete && p == "/api/auth/profile/email":
+		return "profile.email_cancel", "profile", ""
 	case method == http.MethodPost && p == "/api/auth/password":
 		return "profile.password_change", "profile", ""
 	case method == http.MethodPost && p == "/api/auth/totp/enroll":
@@ -444,6 +457,22 @@ func ActionForPath(method, p, id, name string) (string, string, string) {
 		return "uploader.update", "uploader", id
 	case method == http.MethodDelete && strings.HasPrefix(p, "/api/auth/uploaders/"):
 		return "uploader.delete", "uploader", id
+
+	// Importing from another cloud (handlers/imports.go). A sign-in begun, or
+	// asked about every few seconds, writes no row: the answer that connected
+	// a source names its own (Imports.Poll, SetAuditAction).
+	case method == http.MethodPost && strings.HasPrefix(p, "/api/files/imports/connect"):
+		return "", "", ""
+	case method == http.MethodPost && p == "/api/files/imports/sources":
+		return "import_source.connect", "import_source", ""
+	case method == http.MethodPost && strings.HasPrefix(p, "/api/files/imports/sources/") && strings.HasSuffix(p, "/disconnect"):
+		return "import_source.disconnect", "import_source", id
+	case method == http.MethodPost && p == "/api/files/imports":
+		return "import.start", "import", ""
+	case method == http.MethodPost && strings.HasPrefix(p, "/api/files/imports/") && strings.HasSuffix(p, "/run"):
+		return "import.start", "import", id
+	case method == http.MethodDelete && strings.HasPrefix(p, "/api/files/imports/"):
+		return "import.delete", "import", id
 
 	// ── shares ──
 	case method == http.MethodPost && p == "/api/files/share":
@@ -485,6 +514,10 @@ func ActionForPath(method, p, id, name string) (string, string, string) {
 		return "file.archive_create", "node", ""
 	case method == http.MethodPost && p == "/api/files/archive/add":
 		return "file.archive_add", "node", ""
+	// Asking for suggestions changes no tag; the row is there because the
+	// file's text went to the AI provider.
+	case method == http.MethodPost && p == "/api/files/manager/tags/suggest":
+		return "file.tags_suggest", "node", ""
 	case method == http.MethodPost && strings.HasPrefix(p, "/api/files/manager/tags"):
 		return "file.tags_set", "node", ""
 	case method == http.MethodPost && strings.HasPrefix(p, "/api/files/manager/star"):
@@ -573,6 +606,17 @@ func ActionForPath(method, p, id, name string) (string, string, string) {
 		case method == http.MethodDelete:
 			return "tenant_domain.delete", "tenant_domain", id
 		}
+	// An app in the tenant (handlers/tenant_apps.go; the handler sets the
+	// app, the tenant and which settings - never a value).
+	case strings.HasPrefix(p, "/api/admin/tenant/apps/"):
+		switch {
+		case strings.HasSuffix(p, "/settings"):
+			return "tenant_app.settings_set", "app_plugin", ""
+		case strings.HasSuffix(p, "/enabled"):
+			return "tenant_app.enabled_set", "app_plugin", ""
+		default:
+			return "tenant_app.setup", "app_plugin", ""
+		}
 	case method == http.MethodPut && p == "/api/admin/tenant/insecure":
 		return "tenant.insecure_auth_set", "providers", ""
 
@@ -631,6 +675,12 @@ func ActionForPath(method, p, id, name string) (string, string, string) {
 		return "trash.repair", "node", id
 	case method == http.MethodPost && strings.HasPrefix(p, "/api/admin/trash/held/") && strings.HasSuffix(p, "/discard"):
 		return "file.delete", "node", id
+	// Files in the trash without an entry (task #586): put into a folder, or
+	// deleted for good. The row names the storage and the files.
+	case method == http.MethodPost && p == "/api/admin/trash/strays/restore":
+		return "file.restore", "storage", ""
+	case method == http.MethodPost && p == "/api/admin/trash/strays/delete":
+		return "trash.delete", "storage", ""
 
 	// ── search ──
 	case method == http.MethodPost && p == "/api/admin/search/rebuild":

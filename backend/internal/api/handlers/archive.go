@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/brf-tech/filex/backend/internal/auth"
 	"github.com/brf-tech/filex/backend/internal/confine"
 	"github.com/brf-tech/filex/backend/internal/db"
+	"github.com/brf-tech/filex/backend/internal/e2e"
 	"github.com/brf-tech/filex/backend/internal/e2epolicy"
 	"github.com/brf-tech/filex/backend/internal/filebody"
 	"github.com/brf-tech/filex/backend/internal/leafname"
@@ -189,7 +191,7 @@ func (a *Archive) List(w http.ResponseWriter, r *http.Request) {
 	}
 	storageID, rel, err := a.resolveStorage(r.Context(), req.StorageID, req.Path)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeArchiveStorageRefusal(w, err)
 		return
 	}
 	req.StorageID = storageID
@@ -288,7 +290,7 @@ func (a *Archive) Extract(w http.ResponseWriter, r *http.Request) {
 	req.keyless = keylessDoor(r.Context())
 	storageID, rel, err := a.resolveStorage(r.Context(), req.StorageID, req.Path)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeArchiveStorageRefusal(w, err)
 		return
 	}
 	req.StorageID = storageID
@@ -590,6 +592,8 @@ type landing struct {
 	// set when it could not be loaded, and then every member is withheld.
 	dlSet     *acl.Set
 	dlUnknown bool
+	// ask looks on the storage for a key file the catalogue has not met.
+	ask askMarker
 }
 
 func (a *Archive) newLanding(ctx context.Context, req archiveRequest, drv storage.Driver, writer storage.Writer, progress func(int)) *landing {
@@ -598,6 +602,7 @@ func (a *Archive) newLanding(ctx context.Context, req archiveRequest, drv storag
 		st: a.storageRow(ctx, req.StorageID), sy: a.sync(),
 		progress: progress, keys: make([]string, 0),
 	}
+	l.ask = askStorage(ctx, func(int64) (storage.Driver, error) { return drv, nil }, req.StorageID).remembered()
 	l.mkdirer, _ = drv.(storage.Mkdirer)
 	if a.ACL != nil {
 		l.locks = a.ACL.Locks(ctx, req.StorageID)
@@ -664,9 +669,68 @@ func (l *landing) target(name string) (string, bool) {
 	return target, true
 }
 
+// inEncrypted is the encrypted folder what lands at target lands in, "" and
+// false when it is none.
+func (l *landing) inEncrypted(target string) (string, bool, error) {
+	return encryptedRootAt(l.ctx, l.a.Store, l.ask, l.req.StorageID, path.Dir(target))
+}
+
+// unknown leaves a member out because nobody could say whether it would land
+// in an encrypted folder. Counted with the refusals trying again may mend.
+func (l *landing) unknown(err error) {
+	slog.Warn("archive: skipped a member: encrypted folder lookup", slog.String("err", err.Error()))
+	l.refused++
+}
+
+// skipEncrypted leaves a member out for the encrypted folder root it would
+// land in. That the folder is encrypted is said only to somebody who may see
+// it.
+func (l *landing) skipEncrypted(name, root string) {
+	reason := skipNotExtracted
+	if aclAllowID(l.ctx, l.a.ACL, l.a.Store, l.req.StorageID, root, acl.LevelViewer) {
+		reason = skipEncryptedFolder
+	}
+	l.skips.add(name, reason)
+}
+
+// dirBelongs reports whether the member folder target may be made. In a folder
+// whose names are encrypted a readable one is left out and said. A vault's
+// folders are made for the files in them (file, below), never on their own.
+func (l *landing) dirBelongs(name, target string) bool {
+	root, enc, err := l.inEncrypted(target)
+	if err != nil {
+		l.unknown(err)
+		return false
+	}
+	if !enc {
+		return true
+	}
+	below := strings.Split(strings.Trim(strings.TrimPrefix(strings.Trim(target, "/"), root), "/"), "/")
+	key := readSmall(l.ctx, l.drv, strings.Trim(path.Join(root, e2e.MarkerName), "/"))
+	if _, isVault, _ := e2e.ParseVaultKeyFile(key); isVault {
+		if below[0] != "v" {
+			l.skipEncrypted(name, root)
+		}
+		return false
+	}
+	if len(key) > 0 && !e2e.NamesEncrypted(key) {
+		return true
+	}
+	for _, seg := range below {
+		if !e2e.LooksEncryptedName(seg) {
+			l.skipEncrypted(name, root)
+			return false
+		}
+	}
+	return true
+}
+
 func (l *landing) dir(name string) {
 	target, ok := l.target(name)
 	if !ok || l.mkdirer == nil {
+		return
+	}
+	if !l.dirBelongs(name, target) {
 		return
 	}
 	if kerr := storage.EnsureDirTarget(l.ctx, l.drv, target); kerr != nil {
@@ -697,7 +761,10 @@ func (l *landing) file(name string, size int64, open func() (io.ReadCloser, erro
 	// An archive carrying both `X` and `X/y` would recreate the collision
 	// this guard exists to stop — skip the member, extract the rest.
 	if kerr := storage.EnsureFileTarget(l.ctx, l.drv, target); kerr != nil {
-		slog.Warn("archive: skipped member colliding with a folder",
+		if reason := reasonOfWrite(kerr); reason != "" {
+			l.skips.add(name, reason)
+		}
+		slog.Warn("archive: skipped member colliding with what is there",
 			slog.String("target", target), slog.String("err", kerr.Error()))
 		return nil
 	}
@@ -714,7 +781,41 @@ func (l *landing) file(name string, size int64, open func() (io.ReadCloser, erro
 		}
 		return nil
 	}
-	if l.parents && l.mkdirer != nil {
+	if existed && path.Base(target) == e2e.MarkerName {
+		l.keyFileThere(name, target, open)
+		return nil
+	}
+	// ⚠ Where the MEMBER lands, not only the folder unpacked into: an archive
+	// holding `Secret/a.txt` meets an encrypted `Secret` that is already there.
+	encRoot, encrypted, err := l.inEncrypted(target)
+	if err != nil {
+		l.unknown(err)
+		return nil
+	}
+	// Another folder's key file: encrypted folders do not nest
+	// (e2e.ErrNestedEncrypted), so it stays out and is said.
+	if encrypted && path.Base(target) == e2e.MarkerName && strings.Trim(path.Dir("/"+strings.Trim(target, "/")), "/") != encRoot {
+		l.skipEncrypted(name, encRoot)
+		return nil
+	}
+	if encrypted {
+		rc, err := open()
+		if err != nil {
+			slog.Warn("archive: member open", slog.String("err", err.Error()))
+			return nil
+		}
+		head, whole, err := peekHead(rc)
+		_ = whole.Close()
+		if err != nil {
+			slog.Warn("archive: member read", slog.String("err", err.Error()))
+			return nil
+		}
+		if !belongsInEncrypted(target, head) {
+			l.skipEncrypted(name, encRoot)
+			return nil
+		}
+	}
+	if (l.parents || encrypted) && l.mkdirer != nil {
 		parent := path.Dir(target)
 		_ = l.mkdirer.Mkdir(l.ctx, parent)
 		if l.st != nil {
@@ -724,7 +825,9 @@ func (l *landing) file(name string, size int64, open func() (io.ReadCloser, erro
 	// The last moment at which the bytes this member is about to replace
 	// still exist -- see writehook/overwrite.go. Counted in `refused`, not
 	// folded into the permanent skips above.
-	if kerr := writehook.BeforeOverwrite(l.ctx, l.req.StorageID, target); kerr != nil {
+	done, kerr := writehook.Overwrite(l.ctx, l.req.StorageID, target)
+	defer done()
+	if kerr != nil {
 		slog.Warn("archive: skipped member refused: snapshot",
 			slog.String("target", target), slog.String("err", kerr.Error()))
 		l.refused++
@@ -754,6 +857,23 @@ func (l *landing) file(name string, size int64, open func() (io.ReadCloser, erro
 	l.keys = append(l.keys, target)
 	l.progress(len(l.keys))
 	return nil
+}
+
+// keyFileThere is a member that is the key file of a folder that has one. It
+// never replaces it: the folder may have been made anew since the archive, and
+// with the old key file back nothing in it would open again. The same bytes
+// are not worth a word; others are said.
+func (l *landing) keyFileThere(name, target string, open func() (io.ReadCloser, error)) {
+	const most = 1 << 20 // readSmall's
+	if rc, err := open(); err == nil {
+		theirs, rerr := io.ReadAll(io.LimitReader(rc, most+1))
+		_ = rc.Close()
+		ours := readSmall(l.ctx, l.drv, target)
+		if rerr == nil && len(ours) > 0 && bytes.Equal(theirs, ours) {
+			return
+		}
+	}
+	l.skipEncrypted(name, strings.Trim(path.Dir("/"+strings.Trim(target, "/")), "/"))
 }
 
 func (l *landing) result() map[string]any {
@@ -821,7 +941,7 @@ func (a *Archive) Add(w http.ResponseWriter, r *http.Request) {
 	}
 	storageID, rel, err := a.resolveStorage(r.Context(), req.StorageID, req.Path)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeArchiveStorageRefusal(w, err)
 		return
 	}
 	req.StorageID = storageID
@@ -919,6 +1039,11 @@ func (a *Archive) Add(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The archive is rebuilt here, in plaintext.
+	if refusePlaintextInto(w, r, a.Store, askStorage(r.Context(), a.StorageResolver, req.StorageID), req.StorageID, path.Dir(req.Path)) {
+		return
+	}
+
 	// New tmp file we'll stream the rebuilt archive into.
 	tmp, err := os.CreateTemp("", "filex-zip-add-*.zip")
 	if err != nil {
@@ -998,9 +1123,15 @@ func (a *Archive) Add(w http.ResponseWriter, r *http.Request) {
 	}
 	// The last moment at which the bytes this archive is about to replace
 	// still exist -- see writehook/overwrite.go.
-	if err := writehook.BeforeOverwrite(r.Context(), req.StorageID, req.Path); err != nil {
+	done, err := writehook.Overwrite(r.Context(), req.StorageID, req.Path)
+	defer done()
+	if err != nil {
 		writeSnapshotFailed(w, r, "archive add: snapshot", err,
 			slog.Int64("storage", req.StorageID), slog.String("path", req.Path))
+		return
+	}
+	// Asked again: packing took its time, and the folder may be encrypted by now.
+	if refusePlaintextInto(w, r, a.Store, askStorage(r.Context(), a.StorageResolver, req.StorageID), req.StorageID, path.Dir(req.Path)) {
 		return
 	}
 	if err := writer.Write(r.Context(), req.Path, tmp, stat.Size()); err != nil {
@@ -1016,6 +1147,34 @@ func (a *Archive) Add(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// errArchiveNoStorage is resolveStorage's answer to an explicit storage id the
+// caller's tenant does not have.
+var errArchiveNoStorage = errors.New("storage not found")
+
+// writeArchiveStorageRefusal answers a request resolveStorage refused: the 404
+// ownsStorage writes for a storage that is not the tenant's, 400 for a path
+// that names no storage.
+func writeArchiveStorageRefusal(w http.ResponseWriter, err error) {
+	if errors.Is(err, errArchiveNoStorage) {
+		notFound(w, "storage")
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+}
+
+// accountReaches reports whether the account ctx runs for still has storageID
+// in its tenant. A queued job has no request scope behind it, and a storage can
+// change tenants while the job waits (ops.SetTenantGuard asks the same of the
+// job's own storages). An install without tenants, or a job without an account,
+// is not asked.
+func (a *Archive) accountReaches(ctx context.Context, storageID int64) bool {
+	if !a.MultiTenant {
+		return true
+	}
+	u := auth.UserFrom(ctx)
+	return u == nil || db.AccountReaches(ctx, a.Store, u, storageID)
+}
+
 // resolveStorage takes the SFC's `path` (which may be either a bare
 // relative path or `<adapter>://<rel>`) plus an optional `storage_id`
 // and returns the resolved (storage_id, relative_path) pair.
@@ -1024,6 +1183,12 @@ func (a *Archive) Add(w http.ResponseWriter, r *http.Request) {
 //  1. Explicit `storage_id` in the body (legacy embed.js).
 //  2. `<adapter>://` prefix on `path`.
 //  3. Fall back to storages[0].
+//
+// Every storage it returns is one the caller's tenant may reach. A path is
+// looked up among the tenant's own storages (tenantstore); an explicit id is
+// asked here, in the one place every archive door gets its storage from, so a
+// door cannot forget to. Both an id of another tenant and an id that names
+// nothing are errArchiveNoStorage for a confined caller.
 func (a *Archive) resolveStorage(ctx context.Context, explicitID int64, fullPath string) (int64, string, error) {
 	adapter, rel := splitAdapterPath(fullPath)
 	// The read side's path guard, as every other door asks it (task #238):
@@ -1034,6 +1199,9 @@ func (a *Archive) resolveStorage(ctx context.Context, explicitID int64, fullPath
 		return 0, "", errors.New("bad path")
 	}
 	if explicitID > 0 {
+		if scope, confined := confinedScope(ctx); confined && !scope.CanAccessStorage(explicitID) {
+			return 0, "", errArchiveNoStorage
+		}
 		return explicitID, strings.Trim(rel, "/"), nil
 	}
 	storages, err := a.Store.ListEnabledStorages(ctx)

@@ -62,9 +62,9 @@ func Mount(fsys *FS, mountpoint string, debug bool) (*Server, error) {
 		// The label shown next to the drive in Explorer. Without it the mount
 		// is an unnamed volume, which tells nobody which of several it is.
 		"-o", "volname=filex",
-		// ⚠ Case-insensitive, because Windows is: a program that opens
-		// `Report.PDF` after listing `report.pdf` must find it, and every
-		// installer and half the editors on the platform do exactly that.
+		// The mount belongs to whoever runs it. ⚠ These options say nothing
+		// about letter case: a name goes to the server as the program spelled
+		// it, and the server answers for the name as the storage holds it.
 		"-o", "uid=-1", "-o", "gid=-1",
 		// ⚠⚠ WinFsp answers an open with the size it asked for a moment EARLIER,
 		// by name, which is a listing's - and by default repeats it for a second
@@ -154,6 +154,13 @@ type winFS struct {
 }
 
 func (w *winFS) ctx() context.Context { return context.Background() }
+
+// opener is ctx with the program that makes the call. WinFsp knows it for an
+// open and a create, and for nothing else that is asked here.
+func (w *winFS) opener() context.Context {
+	_, _, pid := fuse.Getcontext()
+	return asProcess(w.ctx(), max(pid, 0))
+}
 
 // errc turns an error into the negative errno cgofuse expects.
 //
@@ -288,7 +295,7 @@ func openFlags(flags int) int {
 }
 
 func (w *winFS) Open(p string, flags int) (int, uint64) {
-	h, err := w.fs.OpenFile(w.ctx(), p, openFlags(flags))
+	h, err := w.fs.OpenFile(w.opener(), p, openFlags(flags))
 	if err != nil {
 		return errc(err), ^uint64(0)
 	}
@@ -296,7 +303,7 @@ func (w *winFS) Open(p string, flags int) (int, uint64) {
 }
 
 func (w *winFS) Create(p string, flags int, _ uint32) (int, uint64) {
-	h, err := w.fs.CreateFile(w.ctx(), p, openFlags(flags)|os.O_RDWR)
+	h, err := w.fs.CreateFile(w.opener(), p, openFlags(flags)|os.O_RDWR)
 	if err != nil {
 		return errc(err), ^uint64(0)
 	}

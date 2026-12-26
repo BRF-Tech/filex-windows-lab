@@ -75,6 +75,10 @@ type TreeWalker interface {
 	WalkTree(ctx context.Context, path string, fn func(Object) error) error
 }
 
+// EmptyMarker is the name of the hidden object that keeps an otherwise empty
+// folder on an object store (the S3 driver's Mkdir). It is in no listing.
+const EmptyMarker = ".empty"
+
 // ObjectByObject reports whether d moves, copies and trashes a folder one
 // object at a time: an object store (it walks a tree in one pass, TreeWalker),
 // directly or as a replicated storage's primary. Moving or trashing a folder
@@ -83,7 +87,9 @@ type TreeWalker interface {
 // folder's prefixes rather than holding the storage's row gate
 // (internal/rowgate FenceCtx, FenceFor).
 func ObjectByObject(d Driver) bool {
-	if r, ok := d.(*ReplicatedDriver); ok {
+	// ⚠ AsReplicated, not a type assertion: the server hands out the wrapper
+	// in one of its shapes (Shaped), and none of those is a *ReplicatedDriver.
+	if r, ok := AsReplicated(d); ok {
 		d = r.Primary()
 	}
 	_, ok := d.(TreeWalker)

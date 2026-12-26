@@ -109,6 +109,22 @@ func (p *Pipeline) openSource(ctx context.Context, drv storage.Driver, node *mod
 	}{io.MultiReader(bytes.NewReader(head[:n]), rc), rc}, nil
 }
 
+// readSource is the first limit bytes of node's file, which is closed again
+// when it returns.
+//
+// ⚠ Drawing comes after that, never with the file open: on Windows nobody can
+// rename or delete a file filex has open (storage/drivers/local/retry.go), and
+// the lines of a small .txt took longer to draw than a rename waits. Every
+// rename of a .txt just saved was refused.
+func (p *Pipeline) readSource(ctx context.Context, drv storage.Driver, node *model.Node, limit int64) ([]byte, error) {
+	rc, err := p.openSource(ctx, drv, node)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(io.LimitReader(rc, limit))
+}
+
 // errEncryptedContent: the source is end-to-end encrypted (see openSource).
 var errEncryptedContent = errors.New("thumb: end-to-end encrypted content")
 
@@ -409,9 +425,9 @@ func (p *Pipeline) drawBuiltin(ctx context.Context, node *model.Node, drv storag
 	case errors.Is(err, errArchiveLimits):
 		return drawOutcome{state: "skipped", reason: SkipArchiveTooLarge}
 	case errors.Is(err, errNoGlyphs):
-		// Lines in a script the embedded fonts do not have (textdraw.go):
-		// the type icon, not a page of boxes.
-		return drawOutcome{state: "skipped", reason: SkipNoGlyphs}
+		// Lines in a script no font here has (textdraw.go): the type icon, not
+		// a page of boxes.
+		return drawOutcome{state: "skipped", reason: noGlyphsReason()}
 	case errors.Is(err, errThumbBusy):
 		// Not the file's failure: left pending, drawn again once the row is
 		// older than pendingStale (Assess).

@@ -129,9 +129,8 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, p *protocol
 	// ⚠ Both ends are checked, with their OWN rules: a copy is a read of one
 	// object and a write of another, and checking only the destination would
 	// turn CopyObject into a way to read anything the caller can write over.
-	srcSt, code, ok := h.resolveBucket(ctx, p, src.Bucket)
-	if !ok {
-		WriteError(w, r, http.StatusNotFound, code, "the source bucket does not exist")
+	srcSt := h.bucketFor(w, r, p, src.Bucket, "the source bucket does not exist")
+	if srcSt == nil {
 		return
 	}
 	srcSet, err := p.ACL(ctx, srcSt)
@@ -276,7 +275,9 @@ func (h *Handler) performCopy(ctx context.Context, srcSt, dstSt *model.Storage, 
 	// below: the driver Copier fast path and the stream fallback are equally a
 	// destructive write onto dstKey, and server-side CopyObject (rclone copy,
 	// every GUI rename) was unguarded at any size.
-	if err := writehook.BeforeOverwrite(ctx, dstSt.ID, dstKey); err != nil {
+	done, err := writehook.Overwrite(ctx, dstSt.ID, dstKey)
+	defer done()
+	if err != nil {
 		return "", &overwriteRefusedError{err}
 	}
 	if srcSt.ID == dstSt.ID {

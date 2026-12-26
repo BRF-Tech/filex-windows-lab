@@ -82,7 +82,7 @@ import (
 // VersionSnapshotter is the narrow surface save-text needs to capture
 // a snapshot before a destructive write.
 type VersionSnapshotter interface {
-	Snapshot(ctx context.Context, nodeID int64) (*model.NodeVersion, error)
+	SnapshotReplaced(ctx context.Context, node *model.Node) (*model.NodeVersion, error)
 }
 
 // SaveText handles plain-text edits from the SFC's code/markdown viewer.
@@ -99,6 +99,17 @@ type SaveText struct {
 	// Thumbs draws the saved file again. ⚠ Before 0.50 nothing did: an SVG
 	// edited in the built-in editor kept the picture of its first version.
 	Thumbs ThumbPipeline
+	// Manager says which folders the catalogue answers for (uploadAsk). Nil:
+	// the storage is asked about every folder.
+	Manager *Manager
+}
+
+// askAbout is how a save asks whether a folder is encrypted: as an upload does.
+func (h *SaveText) askAbout(ctx context.Context, storageID int64, s *model.Storage) askMarker {
+	if h.Manager != nil && s != nil {
+		return h.Manager.uploadAsk(ctx, s)
+	}
+	return askStorage(ctx, h.StorageResolver, storageID)
 }
 
 // AttachThumbs wires the thumbnail pipeline (see Thumbs).
@@ -277,6 +288,15 @@ func (h *SaveText) Save(w http.ResponseWriter, r *http.Request) {
 	// (saveTextLocks): the row read below is still the row when it is written.
 	unlock := saveTextLocks.Lock(strconv.FormatInt(storageID, 10) + "\x00" + clean)
 	defer unlock()
+	// And the one write of it on any surface (writehook.Turn): what is read,
+	// compared and kept below is still what this save replaces.
+	done, err := writehook.Turn(r.Context(), storageID, rel)
+	defer done()
+	if err != nil {
+		writeSnapshotFailed(w, r, "save-text: turn", err,
+			slog.Int64("storage", storageID), slog.String("path", rel))
+		return
+	}
 	var existing *model.Node
 	if n, err := h.Store.GetNodeByPath(r.Context(), storageID, hash); err == nil {
 		existing = n
@@ -325,6 +345,11 @@ func (h *SaveText) Save(w http.ResponseWriter, r *http.Request) {
 		writePreconditionFailed(w)
 		return
 	}
+	// The editor has no key either: its text is not saved into an encrypted
+	// folder, over a file that lies there unencrypted included.
+	if refuseUpload(w, r, uploadRefusal(r.Context(), h.Store, h.askAbout(r.Context(), storageID, stRow), storageID, rel, []byte(*req.Content))) {
+		return
+	}
 	// This call predates writehook.BeforeOverwrite and still snapshots
 	// directly through h.Versions, because it already has the node row in
 	// hand. What it no longer does is proceed past a failure: it used to log
@@ -335,7 +360,7 @@ func (h *SaveText) Save(w http.ResponseWriter, r *http.Request) {
 	// the same reason every other write surface is: losing history is not a
 	// reason to also lose the file.
 	if existing != nil && h.Versions != nil {
-		if _, snapErr := h.Versions.Snapshot(r.Context(), existing.ID); snapErr != nil {
+		if _, snapErr := h.Versions.SnapshotReplaced(r.Context(), existing); snapErr != nil {
 			writeSnapshotFailed(w, r, "save-text: snapshot", snapErr,
 				slog.Int64("node", existing.ID), slog.Int64("storage", storageID),
 				slog.String("path", rel))

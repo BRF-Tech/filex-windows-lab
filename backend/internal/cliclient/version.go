@@ -30,6 +30,11 @@ const fileVersionHeader = "X-Filex-Version"
 // gets the storage's date, so its version changes while its bytes do not.
 const fileTransferHeader = "X-Filex-Transfer"
 
+// fileContentHeader names the bytes themselves, where the file's storage keeps
+// such a name (an object store's digest). An older server, and one whose
+// storage has none, does not send it.
+const fileContentHeader = "X-Filex-Content"
+
 // FileVersion is one version of a remote file, as an answer described it: its
 // size and date, which is what the server tells versions apart by.
 type FileVersion struct {
@@ -40,6 +45,8 @@ type FileVersion struct {
 	Exact bool
 	// Transfer is the upload these bytes are still arriving from, or "".
 	Transfer string
+	// Content names the bytes, or is "" (SameBytes).
+	Content string
 	// Asked is the server's clock when it answered, in whole seconds.
 	Asked time.Time
 }
@@ -109,6 +116,12 @@ func (v FileVersion) SameForSure(now FileVersion) bool {
 	return v.Settled() || (v.Exact && now.Exact && !v.WholeSeconds())
 }
 
+// SameBytes reports that v and now hold the same bytes whatever their dates
+// say. False when that is not known, too.
+func (v FileVersion) SameBytes(now FileVersion) bool {
+	return v.Content != "" && v.Content == now.Content && v.Size == now.Size
+}
+
 // VersionChangedError is a ranged read refused because the file is no longer
 // the version the caller asked for. None of the other version's bytes are
 // handed over.
@@ -119,6 +132,20 @@ type VersionChangedError struct {
 
 func (e *VersionChangedError) Error() string {
 	return e.Remote + ": the file changed on the server"
+}
+
+// namedVersion is the version an answer's headers name, or nil.
+func namedVersion(h http.Header) *FileVersion {
+	size, ms, _ := strings.Cut(h.Get(fileVersionHeader), ":")
+	n, err1 := strconv.ParseInt(size, 10, 64)
+	m, err2 := strconv.ParseInt(ms, 10, 64)
+	if err1 != nil || err2 != nil {
+		return nil
+	}
+	v := &FileVersion{Size: n, ModTime: time.UnixMilli(m), Exact: true,
+		Transfer: h.Get(fileTransferHeader), Content: h.Get(fileContentHeader)}
+	v.Asked, _ = http.ParseTime(h.Get("Date"))
+	return v
 }
 
 // versionOf reads an answer's headers.
@@ -136,17 +163,11 @@ func versionOf(resp *http.Response) (FileVersion, error) {
 	case http.StatusOK:
 		v.Size = resp.ContentLength
 	}
-	if h := resp.Header.Get(fileVersionHeader); h != "" {
-		size, ms, _ := strings.Cut(h, ":")
-		n, err1 := strconv.ParseInt(size, 10, 64)
-		m, err2 := strconv.ParseInt(ms, 10, 64)
-		if err1 == nil && err2 == nil {
-			if v.Size >= 0 && v.Size != n {
-				return v, fmt.Errorf("cliclient: the answer holds %d bytes of a file of %d", v.Size, n)
-			}
-			v.Size, v.ModTime, v.Exact = n, time.UnixMilli(m), true
-			return v, nil
+	if named := namedVersion(resp.Header); named != nil {
+		if v.Size >= 0 && v.Size != named.Size {
+			return v, fmt.Errorf("cliclient: the answer holds %d bytes of a file of %d", v.Size, named.Size)
 		}
+		return *named, nil
 	}
 	if v.Size < 0 {
 		return v, errors.New("cliclient: the server did not report a size")

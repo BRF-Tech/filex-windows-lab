@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/brf-tech/filex/backend/internal/cliclient"
 	"github.com/brf-tech/filex/backend/internal/localname"
@@ -26,7 +30,8 @@ import (
 // another one since. Then both are kept, the way the sync keeps both: the
 // server's file stays under the name, and this one is uploaded beside it as
 // `plan (conflict 2026-12-20 15.04).txt`. The program is told its close failed,
-// because the file of that name is not what it wrote.
+// because the file of that name is not what it wrote. A program that saves by
+// putting a new file in the document's place is replace.go's.
 
 // compareMax is the largest file that is fetched to see whether a newer
 // version is really another one.
@@ -46,6 +51,7 @@ func (c *content) save(ctx context.Context) error {
 func (c *content) trySave(ctx context.Context) error {
 	c.mu.Lock()
 	p, size, todo := c.path, c.size, c.dirty && !c.gone
+	c.sent = time.Now()
 	c.mu.Unlock()
 	if !todo {
 		return nil
@@ -117,7 +123,7 @@ func (c *content) compare(ctx context.Context, remote string, now cliclient.File
 	// seconds - the storage keeps no finer one, or a server before 0.72 does not
 	// say it - two saves can share it.
 	same := there && base.Same(now)
-	if same && base.SameForSure(now) {
+	if (same && base.SameForSure(now)) || (there && base.SameBytes(now)) {
 		return theirsIsBase, nil
 	}
 	if now.Size <= compareMax && (now.Size == size || (baseSum != nil && now.Size == base.Size)) {
@@ -197,8 +203,11 @@ func (c *content) saved(ver cliclient.FileVersion) {
 	c.mu.Lock()
 	c.there, c.dirty, c.baseSum = true, false, sum
 	c.become(ver)
-	p := c.path
+	c.now.sum = sum
+	p, now, sent, by := c.path, c.now, c.sent, slices.Collect(maps.Keys(c.writers))
+	c.writers = nil
 	c.mu.Unlock()
+	c.fs.ledger.uploaded(p, by, now, sent)
 	c.fs.Forget(p)
 	c.fs.putAttr(p, statOf(p, ver), nil)
 }
@@ -232,10 +241,18 @@ func (c *content) saveBeside(ctx context.Context, rp cliclient.RemotePath) error
 		c.mu.Unlock()
 		f.openMu.Unlock()
 		c.saved(f.uploaded(ctx, raw, rp.Dir().Join(name).String(), name, size))
+		f.tellOther(ctx, was, name, false)
 		f.notice(fmt.Sprintf("%s changed on the server while it was open here. Both are kept: the version saved here is %s", was, now))
 		return errStale
 	}
 	return errStale
+}
+
+// tellOther has the server tell the person whose save this one met. Their
+// program saw nothing of it, and nor did the window of their mount.
+func (f *FS) tellOther(ctx context.Context, p, name string, theirsIsCopy bool) {
+	remote, _ := f.remoteOf(p)
+	f.cfg.Client.ConflictKept(ctx, remote, name, theirsIsCopy)
 }
 
 // keep writes down what could not be uploaded, when the last program that held
@@ -271,9 +288,22 @@ func (c *content) keep() {
 	f.notice(fmt.Sprintf("%s could not be saved (%v). What was written is in %s", c.path, c.failed, dst))
 }
 
+// printable is msg without what a terminal would act on: names in it are other
+// people's (an account's, a file's), and could move the cursor, colour the
+// window or turn the text around.
+func printable(msg string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return -1
+		}
+		return r
+	}, msg)
+}
+
 // notice tells the person at this computer something no program will: Windows
 // throws the answer to a close away, and most programs do not read it.
 func (f *FS) notice(msg string) {
+	msg = printable(msg)
 	slog.Warn("mount: " + msg)
 	if f.cfg.Notice != nil {
 		f.cfg.Notice(msg)

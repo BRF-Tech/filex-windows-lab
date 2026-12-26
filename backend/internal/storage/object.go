@@ -43,6 +43,19 @@ const (
 	// account's own permissions, so following a link would leave the
 	// configured root with nothing to stop the walk.
 	LinkUnresolved = "unresolved"
+
+	// MetaUnanswered marks an entry the storage names in a listing and could
+	// not say anything else about: a dead network mount in a folder, a disk
+	// error on one file. Its value is the failure in the system's words.
+	//
+	// ⚠ Such an Object is a name and a kind. Its size and date are not known,
+	// and zero is not what they are: nothing may be recorded, compared or
+	// handed to a client from them, and nothing below it is known to be gone.
+	MetaUnanswered = "unanswered"
+
+	// MetaSizeUnknown marks a file whose size the storage did not say. Its Size
+	// is 0, and what it holds may be more.
+	MetaSizeUnknown = "size_unknown"
 )
 
 // Object is a backend-agnostic representation of a single FS entry.
@@ -56,6 +69,13 @@ type Object struct {
 	Mtime    time.Time         `json:"mtime,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
 }
+
+// Unanswered is why the storage could not describe this entry, "" when it
+// could (MetaUnanswered).
+func (o Object) Unanswered() string { return o.Metadata[MetaUnanswered] }
+
+// SizeUnknown: the storage did not say how large the file is (MetaSizeUnknown).
+func (o Object) SizeUnknown() bool { return o.Metadata[MetaSizeUnknown] != "" }
 
 // Event is emitted by Watcher-capable drivers.
 type Event struct {

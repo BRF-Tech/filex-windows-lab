@@ -23,6 +23,7 @@ import (
 
 	"github.com/brf-tech/filex/backend/internal/acl"
 	"github.com/brf-tech/filex/backend/internal/activity"
+	"github.com/brf-tech/filex/backend/internal/aisearch"
 	"github.com/brf-tech/filex/backend/internal/api/handlers"
 	"github.com/brf-tech/filex/backend/internal/appstore"
 	"github.com/brf-tech/filex/backend/internal/archivecli"
@@ -45,7 +46,9 @@ import (
 	"github.com/brf-tech/filex/backend/internal/external"
 	"github.com/brf-tech/filex/backend/internal/filebody"
 	"github.com/brf-tech/filex/backend/internal/filecache"
+	"github.com/brf-tech/filex/backend/internal/filelock"
 	"github.com/brf-tech/filex/backend/internal/identity"
+	"github.com/brf-tech/filex/backend/internal/importer"
 	"github.com/brf-tech/filex/backend/internal/loginguard"
 	"github.com/brf-tech/filex/backend/internal/mailer"
 	"github.com/brf-tech/filex/backend/internal/metrics"
@@ -88,6 +91,7 @@ import (
 	"github.com/brf-tech/filex/backend/internal/vaultlock"
 	"github.com/brf-tech/filex/backend/internal/versioning"
 	"github.com/brf-tech/filex/backend/internal/wasmplugin"
+	"github.com/brf-tech/filex/backend/internal/webpush"
 	"github.com/brf-tech/filex/backend/internal/writegate"
 	"github.com/brf-tech/filex/backend/internal/writehook"
 )
@@ -222,6 +226,9 @@ type Deps struct {
 	// Assistant is the explorer's AI assistant (task #269). Filled by
 	// BuildRouter; internal/server runs its hourly retention sweep after it.
 	Assistant *handlers.Assistant
+	// AISearch is the AI search (internal/aisearch): its index, jobs and
+	// questions. Constructed in BuildRouter when nil.
+	AISearch *aisearch.Service
 	// CoEdit is the editing-together relay (internal/coedit, task #189):
 	// the app interfaces' coedit.* calls (handlers/coedit.go). Nil = off:
 	// they answer 503 coedit_off and an app edits alone. internal/server
@@ -246,6 +253,9 @@ type Deps struct {
 	// internal/server decides it at start; false (a test router) mounts
 	// nothing.
 	TenantLockout bool
+	// ImportSwitches are the two settings about importing from another cloud.
+	// Nil: on, and no internal address.
+	ImportSwitches *importer.Switches
 	// FTPSAddr reports the address the FTPS listener actually bound.
 	//
 	// ⚠⚠ A function, not a string, and read at REQUEST time. Config may say
@@ -572,7 +582,8 @@ func BuildRouter(d *Deps) http.Handler {
 	// read by the explorer embedded on another origin too; X-Filex-Version:
 	// the version an app read, its next save's `expect` (app_ui_beside.go), and
 	// the version of the text the built-in editor read (manager.go streamBody,
-	// save-text's `expect`, GitHub #190).
+	// save-text's `expect`, GitHub #190). X-Filex-Content: the bytes' own name
+	// beside it.
 	// WWW-Authenticate and Mcp-Session-Id: an MCP client running in a
 	// browser on a listed origin reads the OAuth challenge of a 401 and the
 	// session the MCP endpoint opened (docs/MCP.md, OAuth).
@@ -580,7 +591,7 @@ func BuildRouter(d *Deps) http.Handler {
 		AllowedOrigins:   d.Cfg.CORS.AllowedOrigins,
 		AllowedMethods:   d.Cfg.CORS.AllowedMethods,
 		AllowedHeaders:   d.Cfg.CORS.AllowedHeaders,
-		ExposedHeaders:   []string{"Content-Length", "Content-Disposition", "Content-Range", "Retry-After", "X-Filex-Text-Dialect", "X-Filex-Version", "WWW-Authenticate", "Mcp-Session-Id"},
+		ExposedHeaders:   []string{"Content-Length", "Content-Disposition", "Content-Range", "Retry-After", "X-Filex-Text-Dialect", "X-Filex-Version", "X-Filex-Content", "WWW-Authenticate", "Mcp-Session-Id"},
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
@@ -597,6 +608,15 @@ func BuildRouter(d *Deps) http.Handler {
 	// Existing user-facing handlers.
 	mh := handlers.NewManager(d.Store, d.StorageResolver)
 	mh.AttachACL(d.ACL)
+	// Who is editing a file: one table for the drives, WebDAV and the mark in
+	// the listings.
+	fileLocks := filelock.New(d.Store)
+	if d.Cfg.FileLocksPerUser > 0 {
+		fileLocks.MaxPerUser = d.Cfg.FileLocksPerUser
+	}
+	if d.Cfg.FileLocks {
+		mh.FileLocks = fileLocks
+	}
 	mh.E2EPolicy = d.E2EPolicy
 	mh.ThumbSigner = thumbSigner
 	if d.ThumbRefresh != nil {
@@ -682,8 +702,25 @@ func BuildRouter(d *Deps) http.Handler {
 		// the one read surface still blind to staging.
 		d.Thumbs.AttachBody(d.Body)
 	}
+	if d.Versions != nil && d.Versions.Body == nil {
+		// The same for the version history: without it, the version of a file
+		// whose upload is on its way holds what the upload replaces.
+		d.Versions.AttachBody(d.Body)
+	}
 	suh := handlers.NewStagedUpload(d.Store, mh, d.Staging, d.Ops, d.Quota, d.Cfg.Upload.ChunkSize, d.Cfg.Upload.StagingTTL)
 	suh.AttachACL(d.ACL)
+	// What stands in front of the upload routes below, in their order, asked
+	// again while one request sends a file for hours. perm.Middleware first:
+	// it holds what the request has read of the account's permissions.
+	suh.AttachReadmit(func(next http.Handler) http.Handler {
+		for _, mw := range []func(http.Handler) http.Handler{
+			auth.RequireVerb(auth.VerbWrite), confine.Middleware, tenantScope,
+			auth.RequireVerb(auth.VerbRead), auth.Readmit(d.Store), perm.Middleware,
+		} {
+			next = mw(next)
+		}
+		return next
+	})
 	d.StagedUploads = suh
 	// …and back into the manager, so the whole-body surfaces that write through
 	// IngestFile (the public drop link) stage a large file instead of holding
@@ -906,6 +943,9 @@ func BuildRouter(d *Deps) http.Handler {
 			u, err := reachStore.GetUser(ctx, actorID)
 			return err == nil && u != nil && db.AccountReaches(ctx, reachStore, u, storageID)
 		})
+		// …and the encryption boundary the handler asked before it queued a
+		// copy or a move, asked again as each source's turn comes.
+		d.Ops.SetTransferGuard(handlers.TransferGuard(reachStore, d.StorageResolver))
 	}
 	ooh := handlers.NewOnlyOffice(d.OnlyOffice, d.Store, d.StorageResolver)
 	ooh.AttachACL(d.ACL)
@@ -957,16 +997,37 @@ func BuildRouter(d *Deps) http.Handler {
 	assistantH := handlers.NewAssistant(d.Store, assistantCfg, nil, d.ACL)
 	d.Assistant = assistantH
 	ch.Assistant = assistantH
+	// The AI search: search by meaning and tag suggestions. The server wires
+	// it with the queue and the text index it works on; a router built
+	// without (a test) has its settings and nothing to index with.
+	if d.AISearch == nil {
+		d.AISearch = aisearch.New(&aisearch.Config{Store: d.Store, Box: assistantBox}, d.Store, nil, nil)
+	}
+	ch.AISearch = d.AISearch
 	if d.AppPlugins != nil {
 		reg := d.AppPlugins
-		ch.AppDocs = func() []newdoc.Type { return handlers.AppNewDocTypes(reg) }
+		ch.AppDocs = func(r *http.Request) []newdoc.Type {
+			return handlers.AppNewDocTypes(r.Context(), reg, auth.UserFrom(r.Context()))
+		}
 	}
 	ch.Archive = archiveEngine
+	// "Import from another cloud" (handlers/imports.go): the routes, and the
+	// work behind the queue's import rows.
+	importsH := handlers.NewImports(d.Store, d.StorageResolver, d.Ops, assistantBox, d.ImportSwitches)
+	importsH.AttachACL(d.ACL)
+	importsH.AttachE2EPolicy(d.E2EPolicy)
+	importsH.AttachThumbs(d.Thumbs)
+	importsH.AttachSearchIndex(d.Index)
+	importsH.MultiTenant = d.Cfg.MultiTenant
+	if d.Ops != nil {
+		d.Ops.SetImporter(importsH)
+		ch.Imports = importsH
+	}
 	// What the explorer and the admin's Trash page may ask to run on the queue
 	// (queued=1), and only what is wired: the manager renames on it, the trash
 	// handler restores and purges on it.
 	if d.Ops != nil {
-		ch.Queued = []string{"rename"}
+		ch.Queued = []string{"rename", "rename-batch"}
 		if d.Trash != nil {
 			ch.Queued = append(ch.Queued, "restore", "purge")
 		}
@@ -980,6 +1041,12 @@ func BuildRouter(d *Deps) http.Handler {
 	ch.E2EPolicy = d.E2EPolicy
 	// The vault level (encryption level 3): `e2e_vault`, FILEX_E2E_VAULT.
 	ch.E2EVault = d.Cfg.E2EVault
+	ch.FileLocks = d.Cfg.FileLocks
+	// Push to browsers and the phone apps: `push_kinds`.
+	ch.PushKinds = notify.PushKinds(webpush.UsableRelay(d.Cfg.Notify.Push.APNsRelay))
+	if d.Staging.Enabled() {
+		ch.ResumableUpload = handlers.ResumableInterop
+	}
 	// ⚠ Only a non-nil mailer: a nil *mailer.Service stored in the interface
 	// would make the field say "not ready" on a build that never had mail
 	// wired, which is a different fact from "the operator has not set it up".
@@ -997,9 +1064,17 @@ func BuildRouter(d *Deps) http.Handler {
 	stg.DemoMode = d.Cfg.Demo.Mode
 	stg.AuthLive = d.AuthLive
 	ush := handlers.NewUsers(d.Store)
+	ush.Protocols = d.ProtocolAuth
 	ush.ACL = d.ACL
+	ush.Imports = importsH
 	ush.Mailer, ush.Tenants = d.Mailer, tenants
 	ush.Templates = d.Templates
+	// How an account's address changes: one handler (and one limit) for the
+	// profile, the mailed link, an administrator's decision and the link a
+	// refused sign-in mails.
+	emailH := ush.EmailChanges
+	emailH.Mailer, emailH.Templates, emailH.Tenants = d.Mailer, d.Templates, tenants
+	auth.SetAddressOwnerNotice(emailH.NotifyOwner)
 	if d.AuthLive != nil {
 		ush.DirectoryFor = d.AuthLive.DirectoryFor
 	}
@@ -1064,12 +1139,16 @@ func BuildRouter(d *Deps) http.Handler {
 	}
 	provH := handlers.NewProviders(d.Store, d.Cfg.MultiTenant)
 	provH.DemoMode = d.Cfg.Demo.Mode
+	provH.Imports = importsH
 	sxh := handlers.NewSearch(d.Index, d.Store)
 	sxh.AttachACL(d.ACL)
+	sxh.AI = d.AISearch
 
 	// New self-service + admin handlers.
 	authSelf := handlers.NewAuthSelf(d.Store)
 	authSelf.ACL = d.ACL
+	authSelf.Protocols = d.ProtocolAuth
+	authSelf.EmailChanges = emailH
 	dashH := handlers.NewDashboard(d.Store, d.Caps, d.Queue)
 	dashH.DemoMode = d.Cfg.Demo.Mode
 	auditH := handlers.NewAudit(d.Store)
@@ -1117,6 +1196,7 @@ func BuildRouter(d *Deps) http.Handler {
 	storagesAdmH.Plugins = d.Plugins
 	usersAdmH := handlers.NewUsersAdmin(d.Store)
 	usersAdmH.ACL = d.ACL
+	usersAdmH.Protocols = d.ProtocolAuth
 	searchAdmH := handlers.NewSearchAdmin(d.Index, d.Store)
 	queueH := handlers.NewQueue(d.Queue)
 	queueH.AttachStore(d.Store)
@@ -1145,6 +1225,9 @@ func BuildRouter(d *Deps) http.Handler {
 	// the trash service's purge.
 	if d.Ops != nil && d.Trash != nil {
 		d.Ops.SetTrashEmptier(d.Trash)
+		// What a delete at work has put in the trash is not a file without
+		// an entry (trash/strays.go).
+		d.Trash.DeletesSince = d.Ops.DeletesSince
 		trashH.AttachOps(d.Ops)
 		// …and so do a restore and a permanent delete asked with `queued=1`
 		// (ops.OpRestore, ops.OpPurge).
@@ -1155,6 +1238,8 @@ func BuildRouter(d *Deps) http.Handler {
 	// Starred / recent / tag rows carry the caller's `perm` like a folder
 	// listing does — the explorer's context menu is the same in every view.
 	metaH.AttachACL(d.ACL)
+	metaH.FileLocks = mh.FileLocks
+	metaH.AI = d.AISearch
 	metaH.AttachThumbSigner(thumbSigner)
 	if d.ThumbRefresh != nil {
 		metaH.ThumbRefresh = d.ThumbRefresh
@@ -1175,6 +1260,7 @@ func BuildRouter(d *Deps) http.Handler {
 	}
 	saveTextH := handlers.NewSaveText(d.Store, d.StorageResolver)
 	saveTextH.AttachACL(d.ACL)
+	saveTextH.Manager = mh
 	saveTextH.E2EPolicy = d.E2EPolicy
 	saveTextH.AttachSearchIndex(d.Index)
 	if d.Thumbs != nil {
@@ -1197,23 +1283,16 @@ func BuildRouter(d *Deps) http.Handler {
 				// forgets has no other way to notice the instance is still
 				// running fail-open once the incident is over.
 				slog.Warn("versions: fail-open is ON at boot -- a snapshot failure will let the overwrite through and log, instead of refusing the write (FILEX_VERSIONS_FAIL_OPEN=1)")
-				inner := guard
-				guard = func(ctx context.Context, storageID int64, rel string) error {
-					if err := inner(ctx, storageID, rel); err != nil {
-						slog.Warn("overwrite proceeding without a snapshot",
-							slog.Int64("storage", storageID),
-							slog.String("path", rel),
-							slog.String("err", err.Error()))
-					}
-					return nil
-				}
+				writehook.ConfigureFailOpenGuard(guard)
+			} else {
+				writehook.ConfigureOverwriteGuard(guard)
 			}
-			writehook.ConfigureOverwriteGuard(guard)
 			// Its other half: a program that saves by replacement (Excel,
 			// Word, an editor over a mount; GitHub #197) leaves the
 			// document's previous content in the trash, and this makes it the
 			// document's version instead (protocolsync, replacesave.go).
 			writehook.ConfigureKeepAsVersion(d.Versions.KeepAsVersion)
+			suh.AttachVersions(d.Versions.CopyAsVersion)
 		} else {
 			// ⚠ Explicitly nil, not merely "skip wiring". The guard is
 			// process-wide state, so leaving whatever a previous BuildRouter
@@ -1272,6 +1351,13 @@ func BuildRouter(d *Deps) http.Handler {
 	// and where an app connected by redirect may send the person back.
 	desktopAuthH.ACL = d.ACL
 	desktopAuthH.ReturnOrigins = returnOrigins
+	desktopAuthH.Notify = d.Notify
+	desktopAuthH.Origin = tenants.FromRequest
+	// A phone connected from a QR code (handlers/device_pair.go).
+	devicePairH := handlers.NewDevicePair(desktopAuthH)
+	devicePairH.Origin = tenants.ForCaller
+	devicePairH.Realm = tenants.FromRequest
+	devicePairH.Branding = brandingSrc
 
 	// ────── public viewer ──────
 	r.Get("/api/files/share/{token}", sh.HandleMetadata)
@@ -1476,6 +1562,13 @@ func BuildRouter(d *Deps) http.Handler {
 		// redirect (task #370). Closed while no trusted return address is
 		// listed (0.63, connect_not_enabled); the desktop's door above is not.
 		r.Post("/connect/exchange", desktopAuthH.ConnectExchange)
+		// The phone's half of a pairing from a QR code: it has no session, the
+		// one-time ticket lets it ask and the PKCE verifier collects the key,
+		// after the person allowed it in the browser.
+		r.Post("/device/claim", devicePairH.Claim)
+		r.Post("/device/exchange", devicePairH.Exchange)
+		r.Post("/device/confirm", devicePairH.Confirm)
+		r.Post("/device/leave", devicePairH.Leave)
 	})
 
 	r.Post("/api/oauth/register", mcpOAuth.Register)
@@ -1681,6 +1774,20 @@ func BuildRouter(d *Deps) http.Handler {
 		})
 	}
 
+	// Somebody opened a file for editing, closed it, lost the lock or let it
+	// run out: explorers showing the folder draw the mark, or take it away.
+	// Nobody's files changed, so straight to the hub too. ⚠ The frame names
+	// neither the person nor the file: a folder is also open to people who may
+	// only pass through it.
+	if d.Cfg.FileLocks {
+		fileLocks.Announce(func(storageID int64, rel string, infinite bool) {
+			hub.EmitChange(storageID, path.Dir("/"+rel), realtime.ChangeEvent{Action: "modify", Derived: true})
+			if infinite && rel != "" {
+				hub.EmitChange(storageID, "/"+rel, realtime.ChangeEvent{Action: "modify", Derived: true})
+			}
+		})
+	}
+
 	/* bag:b3 event */
 	// Wire the notify sink so the mutation handlers can emit canonical
 	// file/share events (file.uploaded, file.updated, share.created, …) to webhook v2
@@ -1810,6 +1917,11 @@ func BuildRouter(d *Deps) http.Handler {
 		// what the web one does, for every role.
 		accountWrite := auth.RequireVerb(auth.VerbWrite)
 		r.With(accountWrite, handlers.RequirePermission(d.ACL, perm.AccountEdit)).Patch("/api/auth/profile", authSelf.UpdateProfile)
+		// The address a person asked for, or the one they have that nobody
+		// confirmed (handlers/email_changes.go).
+		r.With(accountWrite, handlers.RequirePermission(d.ACL, perm.AccountEdit)).Post("/api/auth/profile/email/verify", emailH.Verify)
+		r.With(accountWrite, handlers.RequirePermission(d.ACL, perm.AccountEdit)).Post("/api/auth/profile/email/confirm", emailH.Confirm)
+		r.With(accountWrite, handlers.RequirePermission(d.ACL, perm.AccountEdit)).Delete("/api/auth/profile/email", emailH.Cancel)
 		r.With(accountWrite, handlers.RequirePermission(d.ACL, perm.AccountEdit)).Post("/api/auth/password", authSelf.ChangePassword)
 		r.With(accountWrite).Post("/api/auth/totp/enroll", authSelf.TotpEnroll)
 		r.With(accountWrite).Post("/api/auth/totp/verify", authSelf.TotpVerify)
@@ -1912,6 +2024,13 @@ func BuildRouter(d *Deps) http.Handler {
 		// makes - access.api for a redirect, access.desktop for a deep link.
 		r.Post("/api/auth/connect/check", desktopAuthH.Check)
 		r.Post("/api/auth/connect/complete", desktopAuthH.Complete)
+		// "Connect a phone": the browser's half of a pairing from a QR code
+		// (handlers/device_pair.go). Session only, like the two above, and each
+		// answer is about the caller's own code alone.
+		r.With(handlers.RequirePermission(d.ACL, perm.AccessDesktop)).Post("/api/auth/device/start", devicePairH.Start)
+		r.Get("/api/auth/device/{id}", devicePairH.Status)
+		r.With(handlers.RequirePermission(d.ACL, perm.AccessDesktop)).Post("/api/auth/device/{id}/allow", devicePairH.Allow)
+		r.Delete("/api/auth/device/{id}", devicePairH.Cancel)
 
 		// gorunum:v3 — what this person chose about the interface itself
 		// (theme, palette, density, language), one document per SURFACE
@@ -1989,8 +2108,9 @@ func BuildRouter(d *Deps) http.Handler {
 			r.Get("/settings", notifH.GetSettings)
 			r.Patch("/settings", notifH.UpdateSettings)
 			// Web Push (task #191, handlers/notification_push.go): this
-			// browser as one of the caller's devices. A session's own -
-			// every handler refuses an API key.
+			// browser, or a phone app signed in with the person's own API
+			// key, as one of the caller's devices. An app's key and one
+			// confined to a folder are refused in the handler.
 			r.Get("/push", notifH.PushStatus)
 			r.Post("/push/subscriptions", notifH.PushSubscribe)
 			r.Delete("/push/subscriptions/{id}", notifH.PushRemove)
@@ -2074,6 +2194,23 @@ func BuildRouter(d *Deps) http.Handler {
 			r.With(write).Post("/ops/{id}/resume", oh.Resume)
 			r.With(write).Post("/ops/{id}/retry", oh.Retry)
 
+			// "Import from another cloud" (handlers/imports.go): a person's own
+			// account elsewhere, so an app token has none to connect. The run
+			// is an ops row, cancelled like any other. The verb is asked before
+			// the kind of key, as on every other route here.
+			person := handlers.RequirePersonalCaller
+			r.With(person).Get("/imports", importsH.List)
+			r.With(write, person).Post("/imports", importsH.Create)
+			r.With(write, person).Post("/imports/connect", importsH.Connect)
+			r.With(write, person).Post("/imports/connect/{key}", importsH.Poll)
+			r.With(write, person).Post("/imports/sources", importsH.ConnectPassword)
+			r.With(person).Get("/imports/sources/{id}/folders", importsH.Folders)
+			r.With(write, person).Post("/imports/sources/{id}/disconnect", importsH.Disconnect)
+			r.With(person).Get("/imports/{id}", importsH.Get)
+			r.With(write, person).Post("/imports/{id}/run", importsH.RunAgain)
+			r.With(person).Get("/imports/{id}/problems", importsH.Problems)
+			r.With(write, person).Delete("/imports/{id}", importsH.Delete)
+
 			// "Get short link" (handlers/short_links.go): the shortener app
 			// answers; the link must be one the caller may mail.
 			r.Get("/short-links", shortH.Get)
@@ -2131,6 +2268,14 @@ func BuildRouter(d *Deps) http.Handler {
 			// `begin` is declared before the `{id}` routes so chi cannot route
 			// the literal segment into the parameter.
 			r.With(write).Post("/upload/begin", suh.Begin)
+			// The same upload as an operating system's own client sends it
+			// (upload_resumable.go): the file in one request, resumed after a
+			// dropped connection from the byte it stopped at.
+			r.Options("/upload/resumable", suh.ResumableOptions)
+			r.With(write).Post("/upload/resumable", suh.ResumableCreate)
+			r.With(write).Head("/upload/resumable/{id}", suh.ResumableOffset)
+			r.With(write).Patch("/upload/resumable/{id}", suh.ResumableAppend)
+			r.With(write).Delete("/upload/resumable/{id}", suh.ResumableCancel)
 			r.With(write).Put("/upload/{id}", suh.Put)
 			r.Get("/upload/{id}", suh.Status)
 			r.With(write).Post("/upload/{id}/commit", suh.Commit)
@@ -2213,6 +2358,11 @@ func BuildRouter(d *Deps) http.Handler {
 				// edits the file's shared description and asks `write`
 				// (Meta.SetTags caps the level it hands tagOps).
 				r.With(handlers.RequirePermission(d.ACL, perm.FilesTag)).Post("/", metaH.SetTags)
+				// Tags that would fit a file (docs/AI-SEARCH.md). It writes
+				// none: what the person accepts comes back through the POST
+				// above. Gated like it - there is nothing to suggest to
+				// somebody who may not tag.
+				r.With(handlers.RequirePermission(d.ACL, perm.FilesTag)).Post("/suggest", metaH.SuggestTags)
 				// Every tag the caller can see, both kinds (Tags panel, Tagged files page).
 				r.Get("/all", metaH.ListAllTags)
 			})
@@ -2325,6 +2475,19 @@ func BuildRouter(d *Deps) http.Handler {
 			r.With(write, del).Post("/e2e/vault/delete", vaultH.Delete)
 			r.Get("/e2e/vault/prefs", vaultH.GetPrefs)
 			r.Put("/e2e/vault/prefs", vaultH.PutPrefs)
+
+			// Who is editing a file (handlers/file_locks.go, docs/API.md → File
+			// locks). `write`, as the file it is about; who has a file is `read`.
+			locksH := &handlers.FileLocks{M: mh, Locks: fileLocks, Enabled: d.Cfg.FileLocks}
+			r.Get("/locks", locksH.Get)
+			r.With(write).Post("/locks", locksH.Take)
+			r.With(write).Post("/locks/renew", locksH.Renew)
+			r.With(write).Post("/locks/release", locksH.Release)
+			r.With(write).Post("/locks/break", locksH.Break)
+			// A client kept two versions of a document: the one who saved it
+			// first is told (handlers/conflict_copy.go).
+			conflictH := &handlers.ConflictCopy{M: mh, MultiTenant: d.Cfg.MultiTenant}
+			r.With(write).Post("/conflict-copy", conflictH.Tell)
 
 			// Quota — current user's usage + limit.
 			r.Get("/quota/me", quotaH.Me)
@@ -2630,6 +2793,10 @@ func BuildRouter(d *Deps) http.Handler {
 					// "Run on share links" (wasmplugin/share_view.go, 0.63).
 					r.Get("/{id}/share-links", apAdm.GetShareLinks)
 					r.Put("/{id}/share-links", apAdm.PutShareLinks)
+					// The app in each tenant (handlers/tenant_apps.go).
+					r.Get("/{id}/tenants", apAdm.Tenants)
+					r.Put("/{id}/tenants/{tenant}", apAdm.PutTenant)
+					r.Put("/{id}/setting-locks", apAdm.PutSettingLocks)
 					r.Get("/{id}/logs", apAdm.Logs)
 					// Setting an app up, Reconfigure (handlers/app_setup.go).
 					r.Get("/{id}/setup", apAdm.Setup)
@@ -2814,6 +2981,14 @@ func BuildRouter(d *Deps) http.Handler {
 				r.Patch("/assistant", assistantAdminH.Patch)
 				r.Post("/assistant/test", assistantAdminH.Test)
 
+				// Admin → Settings → AI search, the platform operator's (asked
+				// in each method).
+				aiSearchAdminH := &handlers.AISearchAdmin{AI: d.AISearch}
+				r.Get("/ai-search", aiSearchAdminH.Get)
+				r.Patch("/ai-search", aiSearchAdminH.Patch)
+				r.Post("/ai-search/test", aiSearchAdminH.Test)
+				r.Post("/ai-search/rebuild", aiSearchAdminH.Rebuild)
+
 				// Admin → Bot protection (internal/captcha), the
 				// platform operator's (asked in each method). The secret is
 				// written, never read back.
@@ -2831,6 +3006,7 @@ func BuildRouter(d *Deps) http.Handler {
 				if tenantSelfH.TLSMode == "" {
 					tenantSelfH.TLSMode = config.TLSModeProxy
 				}
+				tenantAppsH := &handlers.TenantApps{Self: tenantSelfH, Registry: d.AppPlugins}
 				r.Route("/tenant", func(r chi.Router) {
 					r.Get("/", tenantSelfH.Get)
 					r.Post("/auth-providers", tenantSelfH.CreateProvider)
@@ -2843,6 +3019,14 @@ func BuildRouter(d *Deps) http.Handler {
 					r.Delete("/domains/{id}/certificate", tenantSelfH.DeleteCertificate)
 					r.Delete("/domains/{id}", tenantSelfH.DeleteDomain)
 					r.Put("/insecure", tenantSelfH.SetInsecure)
+					// What the tenant has of its own of the installed apps
+					// (handlers/tenant_apps.go).
+					r.Get("/apps", tenantAppsH.List)
+					r.Get("/apps/{app}", tenantAppsH.Get)
+					r.Put("/apps/{app}/settings", tenantAppsH.PutSettings)
+					r.Put("/apps/{app}/enabled", tenantAppsH.PutEnabled)
+					r.Get("/apps/{app}/setup/view", tenantAppsH.SetupView)
+					r.Post("/apps/{app}/setup/view", tenantAppsH.SetupView)
 				})
 
 				// Tenant lifecycle (multi-tenancy). In multi-tenant mode only the
@@ -2946,6 +3130,11 @@ func BuildRouter(d *Deps) http.Handler {
 					r.Get("/held", trashH.HeldList)
 					r.Post("/held/{id}/reattach", trashH.HeldReattach)
 					r.Post("/held/{id}/discard", trashH.HeldDiscard)
+					// Files in a storage's trash no entry stands for (task
+					// #586), and what an administrator does with them.
+					r.Get("/strays", trashH.StraysList)
+					r.Post("/strays/restore", trashH.StraysRestore)
+					r.Post("/strays/delete", trashH.StraysDelete)
 				})
 
 				r.Route("/versions", func(r chi.Router) {
@@ -3086,6 +3275,8 @@ func BuildRouter(d *Deps) http.Handler {
 	}
 	aiAdmin := handlers.NewAIAdmin(handlers.AIAdminDeps{
 		Store:           d.Store,
+		EmailChanges:    emailH,
+		Protocols:       d.ProtocolAuth,
 		Activity:        d.Activity,
 		Caps:            d.Caps,
 		Worker:          d.Worker,
@@ -3124,6 +3315,8 @@ func BuildRouter(d *Deps) http.Handler {
 		ArchiveEngine: archiveEngine,
 		// The AI assistant settings tools: the page's settings and key.
 		Assistant: assistantCfg,
+		// The AI search settings tools: the page's service.
+		AISearch: d.AISearch,
 		// The storage page's filex-watch card: the SAME handler as the
 		// panel's routes, so an agent's status is one record.
 		Watch: watchH,
@@ -3265,7 +3458,7 @@ func BuildRouter(d *Deps) http.Handler {
 	// client then needs /s3 in its endpoint URL and cannot use virtual-hosted
 	// addressing — which is why the host route above is the real answer.
 	r.Mount(s3api.Prefix, s3h)
-	r.Mount("/dav", dav.NewHandler(dav.Config{Enabled: d.Cfg.DAV.Enabled, Store: d.Store, Resolver: d.StorageResolver, ACL: d.ACL, E2EPolicy: d.E2EPolicy, Index: d.Index, Thumbs: d.Thumbs, Body: d.Body, Quota: d.Quota, Space: d.Space, MultiTenant: d.Cfg.MultiTenant, Auth: d.ProtocolAuth, LockDir: filepath.Join(d.Cfg.DataDir, "dav")}))
+	r.Mount("/dav", dav.NewHandler(dav.Config{Enabled: d.Cfg.DAV.Enabled, Store: d.Store, Resolver: d.StorageResolver, ACL: d.ACL, E2EPolicy: d.E2EPolicy, Index: d.Index, Thumbs: d.Thumbs, Body: d.Body, Quota: d.Quota, Space: d.Space, MultiTenant: d.Cfg.MultiTenant, Auth: d.ProtocolAuth, Locks: fileLocks, LockDir: filepath.Join(d.Cfg.DataDir, "dav")}))
 
 	// ────── healthz ──────
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -3423,8 +3616,9 @@ func wireStatic(r chi.Router, fsys fs.FS, base string, brand *shellBrander) {
 	// "/<chunk>.js" relative to the document; without these the
 	// browser fetches them from the host page's root and 404s.
 	// We only honor the hashed-filename convention so we don't
-	// shadow real routes.
-	r.Get("/{chunk:[A-Za-z0-9_]+-[A-Za-z0-9_-]+\\.(js|css)}", func(w http.ResponseWriter, req *http.Request) {
+	// shadow real routes. `.wasm`: the 3D decoders the package ships
+	// (scripts/vite-viewer-files.mjs).
+	r.Get("/{chunk:[A-Za-z0-9_]+-[A-Za-z0-9_-]+\\.(js|css|wasm)}", func(w http.ResponseWriter, req *http.Request) {
 		name := chi.URLParam(req, "chunk")
 		data, err := webFS.ReadFile(name)
 		if err != nil {
@@ -3603,6 +3797,8 @@ func contentTypeForName(name string) string {
 		return "text/css; charset=utf-8"
 	case "js", "mjs":
 		return "application/javascript; charset=utf-8"
+	case "wasm":
+		return "application/wasm"
 	case "json":
 		return "application/json"
 	case "webmanifest":
@@ -3645,7 +3841,7 @@ func hasAssetExt(name string) bool {
 	// a missing manifest falls through to index.html and the browser is handed
 	// HTML with a 200, which reads as a corrupt manifest rather than a missing
 	// file. That is the break 90-pwa-install.cy.ts guards against.
-	for _, ext := range []string{".js", ".css", ".map", ".json", ".webmanifest", ".png", ".jpg", ".jpeg", ".svg", ".webp", ".ico", ".woff", ".woff2", ".ttf"} {
+	for _, ext := range []string{".js", ".css", ".map", ".json", ".webmanifest", ".png", ".jpg", ".jpeg", ".svg", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".wasm"} {
 		if strings.HasSuffix(strings.ToLower(name), ext) {
 			return true
 		}

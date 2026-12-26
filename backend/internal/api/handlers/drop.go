@@ -563,6 +563,18 @@ func (h *Drop) openDropLink(w http.ResponseWriter, r *http.Request, tok, pin str
 		h.refuse(w, r, http.StatusForbidden, map[string]any{"error": "read_only"})
 		return r, nil, false
 	}
+	// A link made before the folder was encrypted (publicLinkRefusal makes none
+	// after): what the visitor sends would lie in it unencrypted. The visitor
+	// is told what an unusable link says, nothing of the folder.
+	if err := plaintextWriteErr(r.Context(), h.Store, h.Manager.StorageResolver, node.StorageID, node.Path); err != nil {
+		if errors.Is(err, errPlaintextIntoEncrypted) {
+			h.refuse(w, r, http.StatusNotFound, map[string]any{"error": "folder_missing"})
+		} else {
+			slog.Error("drop: encrypted folder lookup", slog.String("err", err.Error()))
+			h.refuse(w, r, http.StatusServiceUnavailable, map[string]any{"error": "storage_error"})
+		}
+		return r, nil, false
+	}
 	return r, &dropLink{sh: sh, node: node, st: st, ds: parseDropSettings(sh.DropSettings)}, true
 }
 
@@ -764,6 +776,11 @@ func (h *Drop) deliverDrop(
 func (h *Drop) failWrite(w http.ResponseWriter, r *http.Request, err error, stage string, st *model.Storage, dest string, files int) {
 	code := "storage_unavailable"
 	status := http.StatusServiceUnavailable
+	if errors.Is(err, errUploadNotEncrypted) {
+		// Encrypted since the link was opened: what openDropLink says of it.
+		h.refuse(w, r, http.StatusNotFound, map[string]any{"error": "folder_missing"})
+		return
+	}
 	if errors.Is(err, quota.ErrQuotaExceeded) {
 		// Not an outage: the owner is out of room. Different message, and a
 		// 507 so a client can tell the two apart without parsing prose.

@@ -20,6 +20,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -56,6 +57,9 @@ func (h *AppPlugins) uiView(w http.ResponseWriter, r *http.Request) (*wasmplugin
 	}
 	if state, _ := p.State(); state != wasmplugin.StateRunning {
 		writeErrorSaid(w, r, http.StatusNotFound, "unsupported", "app_not_running", nil)
+		return nil, nil, false
+	}
+	if h.offForCaller(w, r, p) {
 		return nil, nil, false
 	}
 	v, ok := p.Manifest.View(chi.URLParam(r, "view"))
@@ -212,15 +216,17 @@ func (h *AppPlugins) uiSaveOver(w http.ResponseWriter, r *http.Request, p *wasmp
 	// file must be what the session holds - its base or its last save -
 	// whoever of its members saved it last; a session whose saves already go
 	// beside the file (savedTo) asks it of that file, and writes there.
-	inSession, sessionHolds, savedTo := h.coeditSaveHolds(r, p, drv, storageID, rel)
-	holds := sessionHolds
-	if !inSession {
-		holds = uploadExpectHolds(r.Context(), h.Store, h.StorageResolver, storageID, rel, r.URL.Query().Get("expect"))
+	ask := func() (holds bool, at string) {
+		inSession, holds, savedTo := h.coeditSaveHolds(r, p, drv, storageID, rel)
+		if !inSession {
+			holds = uploadExpectHolds(r.Context(), h.Store, h.StorageResolver, storageID, rel, r.URL.Query().Get("expect"))
+		}
+		if savedTo != "" {
+			return holds, savedTo
+		}
+		return holds, rel
 	}
-	at := rel
-	if savedTo != "" {
-		at = savedTo
-	}
+	holds, at := ask()
 	switch {
 	case !holds && !aside.copy:
 		writeErrorSaid(w, r, http.StatusPreconditionFailed, "changed", "app_save_changed", apierr.Params{"name": rel})
@@ -268,7 +274,26 @@ func (h *AppPlugins) uiSaveOver(w http.ResponseWriter, r *http.Request, p *wasmp
 		return
 	}
 	actor := uid
-	if err := h.CommitVersion(r.Context(), storageID, at, body, size, &actor); err != nil {
+	// Asked again once no other write of the file is running, and the session
+	// told before the next one begins (which part of its log this save holds:
+	// editing together), or another member's save would look like a stranger's.
+	still := func(context.Context) error {
+		if holds, now := ask(); !holds || now != at {
+			return errChanged
+		}
+		return nil
+	}
+	landed := func() { h.coeditSaved(r, p, drv, storageID, rel, at) }
+	err = h.commitVersion(r.Context(), storageID, at, body, size, &actor, still, landed)
+	if errors.Is(err, errChanged) {
+		if aside.copy {
+			h.uiSaveAside(w, r, p, v, st, drv, rel, at, aside.ext(at), true, body, size, uid)
+			return
+		}
+		writeErrorSaid(w, r, http.StatusPreconditionFailed, "changed", "app_save_changed", apierr.Params{"name": rel})
+		return
+	}
+	if err != nil {
 		writeSaveFailure(w, r, err)
 		return
 	}
@@ -277,8 +302,6 @@ func (h *AppPlugins) uiSaveOver(w http.ResponseWriter, r *http.Request, p *wasmp
 	} else {
 		h.auditUISave(r, p, storageID, at, size, "version")
 	}
-	// Editing together: which part of the session's log this save holds.
-	h.coeditSaved(r, p, drv, storageID, rel, at)
 	out := map[string]any{"saved": true, "path": st.Name + "://" + at, "name": path.Base(at), "size": size}
 	// A session whose saves go beside the file says so on each of them: a
 	// member who joined after the first is told where its saves go too.

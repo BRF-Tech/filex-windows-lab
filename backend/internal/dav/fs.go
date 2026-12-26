@@ -10,6 +10,7 @@ import (
 	"golang.org/x/net/webdav"
 
 	"github.com/brf-tech/filex/backend/internal/acl"
+	"github.com/brf-tech/filex/backend/internal/filelock"
 	"github.com/brf-tech/filex/backend/internal/model"
 	"github.com/brf-tech/filex/backend/internal/perm"
 	"github.com/brf-tech/filex/backend/internal/protocolsync"
@@ -19,6 +20,7 @@ import (
 	"github.com/brf-tech/filex/backend/internal/storageref"
 	"github.com/brf-tech/filex/backend/internal/syspath"
 	"github.com/brf-tech/filex/backend/internal/trash"
+	"github.com/brf-tech/filex/backend/internal/writehook"
 )
 
 // ⚠ filex's own directories (trash, version history, thumbnails, the desktop
@@ -35,10 +37,58 @@ type davFS struct {
 	p *principal
 
 	sets map[int64]*acl.Set
+	// listed is the asked folder's content, read ahead (unreadable).
+	listed *listing
+	// describes is set for a PROPFIND (storageDir).
+	describes bool
+
+	// replaces is set for a MOVE and a COPY: the library calls RemoveAll for
+	// what is at the destination, and then puts the new item there.
+	replaces bool
+	// turn is the destination's turn, held from before that RemoveAll to the
+	// end of the request (endTurn).
+	turn *heldTurn
+
+	// places: a storage's id by the name a request calls it (place).
+	places map[string]int64
+}
+
+type heldTurn struct {
+	storageID int64
+	rel       string
+	done      func()
+}
+
+// takeTurn waits for rel's turn (writehook.Turn) and keeps it for the rest of
+// the request. ⚠ Before the destination goes to the trash: taken after, a MOVE
+// onto a file somebody else was writing trashed it and was then refused, and
+// the name was left empty.
+func (f *davFS) takeTurn(ctx context.Context, st *model.Storage, rel string) error {
+	if f.inTurn(st, rel) {
+		return nil
+	}
+	done, err := writehook.Turn(ctx, st.ID, rel)
+	if err != nil {
+		return err
+	}
+	f.endTurn()
+	f.turn = &heldTurn{storageID: st.ID, rel: rel, done: done}
+	return nil
+}
+
+func (f *davFS) inTurn(st *model.Storage, rel string) bool {
+	return f.turn != nil && f.turn.storageID == st.ID && f.turn.rel == rel
+}
+
+func (f *davFS) endTurn() {
+	if f.turn != nil {
+		f.turn.done()
+		f.turn = nil
+	}
 }
 
 func newFS(h *Handler, p *principal) *davFS {
-	return &davFS{h: h, p: p, sets: map[int64]*acl.Set{}}
+	return &davFS{h: h, p: p, sets: map[int64]*acl.Set{}, places: map[string]int64{}}
 }
 
 // split normalizes a webdav path into (storage-name, rel). Empty name means
@@ -51,31 +101,14 @@ func (f *davFS) split(name string) (string, string) {
 // storageByName resolves an enabled storage the caller may see, plus its ACL
 // set. Invisible/unknown storages yield os.ErrNotExist (no exists-oracle).
 func (f *davFS) storageByName(ctx context.Context, name string) (*model.Storage, *acl.Set, error) {
-	st, err := storageref.Resolve(ctx, f.h.cfg.Store, name)
-	if err != nil || st == nil || !st.Enabled {
-		return nil, nil, os.ErrNotExist
-	}
-	// Name lookup is a by-name hit against every storage in the install:
-	// tenantstore confines the *list* methods, not this one, so the tenant
-	// gate has to be applied here. ErrNotExist rather than ErrPermission
-	// keeps the no-exists-oracle rule — a foreign storage is indistinguishable
-	// from one that isn't there.
-	if !scopeOf(ctx).CanAccessStorage(st.ID) {
-		return nil, nil, os.ErrNotExist
-	}
-	// A credential confined to a folder (a `root:` token, 0.65) reaches its
-	// own storage and no other: another one answers as a storage that is
-	// not there. Inside its storage the set below is bounded to the folder.
-	if !f.p.ReachesStorage(st.Name) {
-		return nil, nil, os.ErrNotExist
-	}
-	set, err := f.aclSet(ctx, st)
+	st, set, err := f.h.findStorage(ctx, f.p, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, noteUnavailable(ctx, err)
 	}
-	if !set.StorageVisible() {
+	if st == nil {
 		return nil, nil, os.ErrNotExist
 	}
+	f.sets[st.ID] = set
 	return st, set, nil
 }
 
@@ -237,7 +270,7 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMo
 				return nil, os.ErrNotExist // → 409 Conflict on PUT
 			}
 		}
-		return newWriteFile(ctx, f.h, st, drv, rel)
+		return newWriteFile(ctx, f.h, st, drv, rel, f.inTurn(st, rel))
 	}
 
 	// Read side.
@@ -283,6 +316,11 @@ func (f *davFS) RemoveAll(ctx context.Context, name string) error {
 	drv, err := f.h.cfg.Resolver(st.ID)
 	if err != nil {
 		return err
+	}
+	if f.replaces {
+		if err := f.takeTurn(ctx, st, rel); err != nil {
+			return noteMapErr(ctx, err)
+		}
 	}
 	obj, err := drv.Stat(ctx, rel)
 	if err != nil {
@@ -346,7 +384,7 @@ func (f *davFS) RemoveAll(ctx context.Context, name string) error {
 		// The bytes, then the rows, under the storage's row gate
 		// (Syncer.Purge).
 		return mapErr(f.h.sync.Purge(ctx, st, rel, func(ctx context.Context) error {
-			if err := del.Delete(ctx, rel); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			if err := del.Delete(ctx, rel); err != nil && !storage.Gone(err) {
 				return err
 			}
 			return nil
@@ -411,7 +449,11 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 	// it got here (free, or removed for Overwrite: T): asked again under the
 	// gate, with the source, a MOVE that waited refuses a file that landed on
 	// the name meanwhile instead of replacing it (sec055).
-	return noteMapErr(ctx, f.h.sync.Relocate(ctx, st, relSrc, relDst, func(ctx context.Context) error {
+	relocate := f.h.sync.Relocate
+	if f.inTurn(st, relDst) {
+		relocate = f.h.sync.RelocateInTurn
+	}
+	return noteMapErr(ctx, relocate(ctx, st, relSrc, relDst, func(ctx context.Context) error {
 		err := mv.Move(ctx, relSrc, relDst)
 		if err == nil {
 			return nil
@@ -436,7 +478,7 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 			_ = del.Delete(ctx, prefix)
 		}
 		return nil
-	}, protocolsync.StillAsSeen(drv, relSrc, obj), protocolsync.StillFree(drv, relDst, relSrc)))
+	}, protocolsync.StillAsSeen(drv, relSrc, obj), f.h.sync.StillFree(st, drv, relDst, relSrc)))
 }
 
 func (f *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
@@ -475,6 +517,32 @@ func (f *davFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	return newFileInfo(obj), nil
 }
 
+// place is where the lock table keeps a name: by the storage's id, so that a
+// storage reached by its name and by its uid is one storage, and two tenants'
+// storages of one name are two (davlock.Handler.Place). A name that leads to
+// no storage of the caller's is nowhere: nothing can be locked there.
+func (f *davFS) place(ctx context.Context, name string) (filelock.Place, error) {
+	sname, rel := f.split(name)
+	if at, ok := f.places[sname]; ok {
+		return filelock.At(at, rel), nil
+	}
+	id, err := int64(-1), error(nil)
+	if sname != "" {
+		var st *model.Storage
+		if st, _, err = f.h.findStorage(ctx, f.p, sname); err != nil {
+			return filelock.Place{}, noteUnavailable(ctx, err)
+		}
+		if st != nil {
+			id = st.ID
+		}
+	}
+	f.places[sname] = id
+	if id < 0 {
+		return filelock.At(id, name), nil
+	}
+	return filelock.At(id, rel), nil
+}
+
 // exists says whether something is at name, for the lock table alone
 // (davlock.Handler.Exists): a lock ends when what it is on is gone, which is
 // not the caller's to see or not. Unlike Stat it therefore asks no grant,
@@ -507,31 +575,63 @@ func (f *davFS) exists(ctx context.Context, name string) (bool, error) {
 
 // rootDir lists the storages visible to the caller as collections.
 func (f *davFS) rootDir(ctx context.Context) (webdav.File, error) {
-	storages, err := f.h.cfg.Store.ListEnabledStorages(ctx)
+	// One that cannot be asked about fails the list: left out, it would look
+	// removed.
+	visible, err := f.p.VisibleStorages(ctx, f.h.cfg.Store, func(st *model.Storage) (*acl.Set, error) { return f.aclSet(ctx, st) })
 	if err != nil {
-		return nil, err
+		return nil, noteUnavailable(ctx, err)
 	}
-	scope := scopeOf(ctx)
-	infos := make([]os.FileInfo, 0, len(storages))
-	visible := make([]*model.Storage, 0, len(storages))
-	for _, st := range storages {
-		// ListEnabledStorages is already tenant-confined when the store is
-		// the scoped one; re-checking here keeps the root correct even if
-		// /dav is handed a raw store.
-		if !scope.CanAccessStorage(st.ID) || !f.p.ReachesStorage(st.Name) {
-			continue
-		}
-		set, err := f.aclSet(ctx, st)
-		if err != nil || !set.StorageVisible() {
-			continue
-		}
+	infos := make([]os.FileInfo, 0, len(visible))
+	for _, st := range visible {
 		infos = append(infos, syntheticDirInfo(st.Name))
-		visible = append(visible, st)
 	}
 	// A drive mapped to /dav itself asks the root: the storages added up.
 	return withQuota(ctx, newDirFile(syntheticDirInfo("/"), infos), func() space.Figures {
 		return f.h.cfg.Space.Root(ctx, visible)
 	}), nil
+}
+
+// listing is one folder's content, read before the library walked to it.
+type listing struct {
+	storage int64
+	rel     string
+	objs    []storage.Object
+}
+
+// list is drv.List, or what unreadable has just read of the same folder.
+func (f *davFS) list(ctx context.Context, st *model.Storage, drv storage.Driver, rel string) ([]storage.Object, error) {
+	if l := f.listed; l != nil && l.storage == st.ID && l.rel == rel {
+		f.listed = nil
+		return l.objs, nil
+	}
+	return drv.List(ctx, rel)
+}
+
+// unreadable reports whether urlPath, the folder a PROPFIND asks the content
+// of, is one the server's own account may not list. The library skips such a
+// folder's content without a word, wherever it meets one, and it has sent the
+// 207 and the folder's own entry by then: the folder asked for read as an
+// empty one, and a one-way sync client deleted its copy of everything in it.
+// So that folder is asked here first, and what it answers is what the walk
+// lists (list). Every other failure is the walk's to answer.
+func (f *davFS) unreadable(ctx context.Context, urlPath string) bool {
+	sname, rel, ok := splitDavPath(urlPath)
+	if !ok || sname == "" || syspath.InDir(rel) {
+		return false
+	}
+	st, set, err := f.storageByName(ctx, sname)
+	if err != nil || (rel != "" && !set.CanSee(rel)) {
+		return false
+	}
+	drv, err := f.h.cfg.Resolver(st.ID)
+	if err != nil {
+		return false
+	}
+	objs, err := drv.List(ctx, rel)
+	if err == nil {
+		f.listed = &listing{storage: st.ID, rel: rel, objs: objs}
+	}
+	return errors.Is(mapErr(err), os.ErrPermission)
 }
 
 // storageDir lists one directory of a storage, filtered by ACL visibility
@@ -540,9 +640,18 @@ func (f *davFS) storageDir(ctx context.Context, st *model.Storage, set *acl.Set,
 	if rel != "" && !set.CanSee(rel) {
 		return nil, os.ErrNotExist
 	}
-	objs, err := drv.List(ctx, rel)
-	if err != nil {
-		return nil, mapErr(err)
+	objs, err := f.list(ctx, st, drv, rel)
+	// ⚠ The library opens a folder to describe it too, and leaves out one that
+	// does not open: a folder the server's own account may not list was missing
+	// from its parent's listing, which a sync client reads as deleted, and
+	// asked for itself (Depth 0) it was a 200 with nothing in it. It is there;
+	// only its content cannot be read. For a PROPFIND alone: a COPY has made
+	// the new folder by the time it reads the old one.
+	var unlisted error
+	if err = mapErr(err); f.describes && errors.Is(err, os.ErrPermission) {
+		unlisted = err
+	} else if err != nil {
+		return nil, err
 	}
 	infos := make([]os.FileInfo, 0, len(objs))
 	for _, o := range objs {
@@ -562,7 +671,9 @@ func (f *davFS) storageDir(ctx context.Context, st *model.Storage, set *acl.Set,
 	if rel != "" {
 		fiName = path.Base(rel)
 	}
-	return withQuota(ctx, newDirFile(syntheticDirInfo(fiName), infos), func() space.Figures {
+	dir := newDirFile(syntheticDirInfo(fiName), infos)
+	dir.unlisted = unlisted
+	return withQuota(ctx, dir, func() space.Figures {
 		return f.h.cfg.Space.Storage(ctx, st, rel)
 	}), nil
 }
