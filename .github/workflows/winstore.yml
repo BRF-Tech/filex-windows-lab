@@ -1,0 +1,25 @@
+name: Storage on Windows
+on:
+  push:
+    branches: [winstore]
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - shell: bash
+        working-directory: backend
+        run: |
+          rc=0
+          go test -count=1 -v -timeout 20m ./internal/storage/... ./internal/leafname/... > "$RUNNER_TEMP/o" 2>&1 || rc=$?
+          grep -E '^(FAIL|panic:|ok )|--- FAIL' "$RUNNER_TEMP/o" || true
+          grep -E -B25 -- '--- FAIL' "$RUNNER_TEMP/o" | head -400 || true
+          grep -nE 'build failed|undefined|\.go:[0-9]+:[0-9]+:' "$RUNNER_TEMP/o" | head -40 || true
+          exit $rc
