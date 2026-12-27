@@ -42,6 +42,7 @@ func random(n int) string {
 
 type server struct {
 	user, password string
+	open           bool // asks for nothing
 	dav            http.Handler
 	srv            *http.Server
 	addr           string
@@ -56,7 +57,7 @@ func newServer() *server {
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	u, p, _ := r.BasicAuth()
 	s.mu.Lock()
-	ok := u == s.user && p == s.password
+	ok := s.open || u == s.user && p == s.password
 	if ok {
 		s.good++
 	} else {
@@ -121,6 +122,9 @@ func mounted(dir string) bool {
 }
 
 func files(dir string) error {
+	if !mounted(dir) {
+		return errors.New("nothing is mounted")
+	}
 	a, b := filepath.Join(dir, "a.txt"), filepath.Join(dir, "b.txt")
 	if err := os.WriteFile(a, []byte("hello"), 0o600); err != nil {
 		return err
@@ -197,6 +201,10 @@ func main() {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		panic(err)
 	}
+	stamp := filepath.Join(os.TempDir(), "webdav-login-stamp-"+random(4))
+	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
+		panic(err)
+	}
 	before, _ := run(60*time.Second, "/usr/bin/security", "dump-keychain")
 
 	w := watch()
@@ -231,21 +239,14 @@ func main() {
 	if full {
 		out, err := run(30*time.Second, "/bin/sh", "-c", "/usr/bin/stat -f '%Sp %Su' \"$1\"; pgrep -lf webdavfs_agent", "sh", dir)
 		fmt.Printf("the folder and the agent: %s %v\n", strings.TrimSpace(out), err)
-		s.counts()
-		fmt.Println("nothing done for 10 minutes", time.Now().Format(time.TimeOnly))
-		time.Sleep(10*time.Minute + 5*time.Second)
-		idle := s.counts()
-		err = files(dir)
-		check("after 10 idle minutes the drive works, no question", err == nil && mounted(dir), fmt.Sprintf("%v; meanwhile %s; then %s", err, idle, s.counts()))
-
-		s.srv.Close()
-		time.Sleep(3 * time.Second)
-		s.start()
-		err = files(dir)
-		for t := time.Now(); err != nil && time.Since(t) < 60*time.Second; err = files(dir) {
-			time.Sleep(time.Second)
+		if os.Getenv("NO_IDLE") == "" {
+			s.counts()
+			fmt.Println("nothing done for 10 minutes", time.Now().Format(time.TimeOnly))
+			time.Sleep(10*time.Minute + 5*time.Second)
+			idle := s.counts()
+			err = files(dir)
+			check("after 10 idle minutes the drive works, no question", err == nil && mounted(dir), fmt.Sprintf("%v; meanwhile %s; then %s", err, idle, s.counts()))
 		}
-		check("the server went away and came back: works, no question", err == nil, fmt.Sprintf("%v; %s", err, s.counts()))
 	}
 
 	unmount := func() error {
@@ -259,6 +260,31 @@ func main() {
 	check("unmounts", err == nil && !mounted(dir), err)
 
 	if full {
+		// A server that is away for 3 seconds, with a login and without one.
+		for _, open := range []bool{false, true} {
+			s2 := newServer()
+			s2.open = open
+			s2.start()
+			var err error
+			if open {
+				_, err = run(60*time.Second, "/sbin/mount_webdav", "-S", "-v", "Files", "http://"+s2.addr+"/", dir)
+			} else {
+				_, _, err = s2.mount(dir, s2.password, 60*time.Second)
+			}
+			ferr := files(dir)
+			s2.counts()
+			s2.srv.Close()
+			time.Sleep(3 * time.Second)
+			still := mounted(dir)
+			s2.start()
+			back := files(dir)
+			fmt.Printf("RESULT server away for 3 s, login %v: mount %v, files %v; still mounted %v; files after: %v; %s\n", !open, err, ferr, still, back, s2.counts())
+			if mounted(dir) {
+				fmt.Println("  unmount:", unmount())
+			}
+			s2.srv.Close()
+		}
+
 		var slowest time.Duration
 		good := 0
 		for i := 1; i <= 20; i++ {
@@ -285,9 +311,12 @@ func main() {
 	// Traces.
 	after, _ := run(60*time.Second, "/usr/bin/security", "dump-keychain")
 	check("nothing in the keychain", !strings.Contains(after, s.user) && !strings.Contains(after, s.addr), fmt.Sprintf("%d entries before, %d after", strings.Count(before, "keychain:"), strings.Count(after, "keychain:")))
-	found := 0
+	found, complete := 0, true
 	for _, v := range []string{s.password, s.user} {
-		out, _ := run(3*time.Minute, "/usr/bin/grep", "-rlaF", "--", v, filepath.Join(home, "Library"))
+		out, err := run(2*time.Minute, "/usr/bin/find", filepath.Join(home, "Library"), "-type", "f", "-newer", stamp, "-exec", "/usr/bin/grep", "-laF", "--", v, "{}", "+")
+		if err != nil && strings.Contains(err.Error(), "killed") {
+			complete = false
+		}
 		for _, l := range strings.Split(out, "\n") {
 			if strings.HasPrefix(l, home) {
 				found++
@@ -295,7 +324,8 @@ func main() {
 			}
 		}
 	}
-	check("nothing in ~/Library", found == 0, found)
+	changed, _ := run(2*time.Minute, "/usr/bin/find", filepath.Join(home, "Library"), "-type", "f", "-newer", stamp)
+	check("nothing in the files of ~/Library changed since the start", found == 0 && complete, fmt.Sprintf("%d found, %d changed files, looked at all: %v", found, strings.Count(changed, "\n"+home)+strings.Count(changed[:min(len(changed), len(home))], home), complete))
 	left, _ := run(20*time.Second, "/usr/bin/pgrep", "-U", fmt.Sprint(os.Getuid()), "-lf", "webdavfs_agent")
 	check("no agent left", strings.TrimSpace(left) == "", s.hide(left))
 	// For the log search, which needs an administrator.

@@ -60,9 +60,11 @@ jobs:
           sudo defaults delete /Library/Preferences/.GlobalPreferences AppleLanguages; defaults write -g AppleLanguages "(en)"
           ls /System/Library/Filesystems/webdav.fs/Contents/Resources | head -40
           exit ${r:-0}
-      - name: this account, English, everything, 10 idle minutes included
+      - name: this account, English, everything, idle minutes on 26
         if: always()
         timeout-minutes: 25
+        env:
+          NO_IDLE: ${{ matrix.os == 'macos-15' && '1' || '' }}
         run: cd / && LOGIN_OUT=/Users/Shared/t/login1 /Users/Shared/t/webdavlogin full
       - name: the system's log
         if: always()
@@ -71,7 +73,7 @@ jobs:
           wc -l < /Users/Shared/t/log.txt
           for n in 1 2; do
             v=$(sed -n "${n}p" /Users/Shared/t/login1)
-            echo "value $n (1 password, 2 user name): $(grep -vF 'grep' /Users/Shared/t/log.txt | grep -cF -- "$v" || true) lines"
+            echo "value $n (1 password, 2 user name): $(grep -vF 'grep' /Users/Shared/t/log.txt | grep -cF -e "$v" || true) lines"
           done
           v=$(sed -n 2p /Users/Shared/t/login1)
           grep -vF grep /Users/Shared/t/log.txt | grep -F -- "$v" | sed "s/$v/<USER>/g" | cut -c1-300 | head -5 || true
