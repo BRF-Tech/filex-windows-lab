@@ -1,0 +1,68 @@
+# Does macOS's `mount_webdav -i` take its user name and password from a
+# pseudo-terminal? A small WebDAV server on the same computer asks for them.
+name: macOS WebDAV login
+
+on:
+  push:
+    branches: [measure/macos-webdav-login]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: build
+        run: |
+          mkdir -p /Users/Shared/t && chmod 777 /Users/Shared/t
+          (cd webdavlogin && go mod tidy && go vet . && go build -trimpath -o /Users/Shared/t/webdavlogin .)
+      - name: this account, English, everything
+        run: cd / && LOGIN_OUT=/Users/Shared/t/login1 /Users/Shared/t/webdavlogin full
+      - name: the system's log
+        if: always()
+        run: |
+          sudo log show --last 25m --info --debug --style compact > /Users/Shared/t/log.txt 2>/dev/null || true
+          wc -l < /Users/Shared/t/log.txt
+          for n in 1 2; do
+            v=$(sed -n "${n}p" /Users/Shared/t/login1)
+            echo "value $n (1 password, 2 user name): $(grep -vF 'grep' /Users/Shared/t/log.txt | grep -cF -- "$v" || true) lines"
+          done
+          v=$(sed -n 2p /Users/Shared/t/login1)
+          grep -vF grep /Users/Shared/t/log.txt | grep -F -- "$v" | sed "s/$v/<USER>/g" | cut -c1-300 | head -5 || true
+      - name: an account without a screen session
+        if: always()
+        run: |
+          sudo sysadminctl -addUser plainuser -password "P-$(openssl rand -hex 12)" 2>&1 | tail -1
+          sudo createhomedir -c -u plainuser > /dev/null 2>&1 || true
+          launchctl print "gui/$(id -u plainuser)" > /dev/null 2>&1 && echo "it has a screen session" || echo "no screen session"
+          cd / && sudo -n -u plainuser -H /Users/Shared/t/webdavlogin basic
+      - name: the same account in Turkish and in German
+        if: always()
+        run: |
+          cd /
+          for l in tr_TR de_DE; do
+            sudo -n -u plainuser -H defaults write -g AppleLanguages "(${l%_*})"
+            sudo -n -u plainuser -H defaults write -g AppleLocale "$l"
+            sudo -n -u plainuser -H env LANG=$l.UTF-8 LC_ALL=$l.UTF-8 /Users/Shared/t/webdavlogin basic
+          done
+      - name: the whole system in Turkish
+        if: always()
+        run: |
+          cd /
+          sudo languagesetup -langspec tr 2>&1 | tail -1 || true
+          sudo defaults write /Library/Preferences/.GlobalPreferences AppleLanguages "(tr)"
+          defaults write -g AppleLanguages "(tr)"
+          LANG=tr_TR.UTF-8 LC_ALL=tr_TR.UTF-8 /Users/Shared/t/webdavlogin basic
+          ls /System/Library/Filesystems/webdav.fs/Contents/Resources | head -40
