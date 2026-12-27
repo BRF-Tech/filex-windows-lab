@@ -31,6 +31,7 @@ try {
   subst W: Y:\
   foreach ($drv in 'Y:', 'W:') {
     "`n######## $drv"
+    $env:LAB_STEM = "libre$($drv[0])"  # the lock a killed LibreOffice leaves stays for 3 minutes
     [void](Invoke-WebRequest "http://127.0.0.1:18091/__mark?name=$([uri]::EscapeDataString("#### through $drv"))")
     $so = Start-Process "$prog\soffice.exe" '--norestore --nologo --nofirststartwizard --nodefault --accept="socket,host=127.0.0.1,port=2002;urp;"' -PassThru
     $ErrorActionPreference = 'Continue'

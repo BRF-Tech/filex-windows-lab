@@ -9,6 +9,7 @@ from com.sun.star.beans import PropertyValue
 
 drive, addr, labtool, needles = sys.argv[1:5]
 scan_dirs = sys.argv[5:]
+STEM = os.environ.get("LAB_STEM", "libre")
 HTTP = addr.startswith("http")  # else the folder the server serves
 work = os.environ.get("LAB_WORK", r"C:\lab\work")
 tag = os.environ["LAB_TAG"]
@@ -123,7 +124,7 @@ except Exception as e:
     say("autosave not set:", e)
 
 for kind in ("docx", "xlsx", "pptx"):
-    name = "libre.%s" % kind
+    name = STEM + ".%s" % kind
     local = os.path.join(work, name)
     d = desktop.loadComponentFromURL("private:factory/" + FACTORY[kind], "_blank", 0, ())
     write(d, kind, 0, "as it was " + tag)
@@ -162,10 +163,10 @@ for kind in ("docx", "xlsx", "pptx"):
         say(name, "save", k, "%.0f ms," % ms, "whole in the mount" if ok else "NOT whole in the mount (%d bytes)" % len(b), hashlib.sha256(b).hexdigest()[:12])
         time.sleep(2)
     if kind == "docx":
-        scan("libre.docx open and saved")
+        scan(STEM + ".docx open and saved")
         d.Text.setString("not saved yet " + tag)
         time.sleep(100)
-        scan("libre.docx changed, not saved, autosave has run")
+        scan(STEM + ".docx changed, not saved, autosave has run")
         d.store()
     # The document changed elsewhere while it is open here for writing.
     code = 999
@@ -192,9 +193,9 @@ for kind in ("docx", "xlsx", "pptx"):
 
 # A presentation of more than 60 MB (a picture that does not compress).
 if not HTTP:
-    name = "libre-large.pptx"
+    name = STEM + "-large.pptx"
     local = os.path.join(work, name)
-    shutil.copyfile(os.path.join(work, "libre.pptx"), local)
+    shutil.copyfile(os.path.join(work, STEM + ".pptx"), local)
     with zipfile.ZipFile(local, "a", zipfile.ZIP_STORED) as z:
         z.writestr("ppt/media/padding.bin", os.urandom(66000000))
     put(name, local)
@@ -204,7 +205,7 @@ if not HTTP:
     d.close(True)
 
 # Changed elsewhere, then opened again.
-name = "libre-fresh.docx"
+name = STEM + "-fresh.docx"
 for k in (1, 2):
     d = desktop.loadComponentFromURL("private:factory/swriter", "_blank", 0, prop(Hidden=True))
     d.Text.setString("version %d %s" % (k, tag))
@@ -234,7 +235,7 @@ while time.time() - t < 150:
 
 scan("every document closed, LibreOffice still running")
 # A document changed and not saved when the program is ended by force.
-d = desktop.loadComponentFromURL(url(drive + "\\libre.docx"), "_blank", 0, ())
+d = desktop.loadComponentFromURL(url(drive + "\\" + STEM + ".docx"), "_blank", 0, ())
 d.Text.setString("not saved yet, before the crash " + tag)
 time.sleep(90)
 say("leaving a changed document open")

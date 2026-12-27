@@ -1,5 +1,8 @@
 # Run by an ordinary account. smb.ps1 is the other half.
 param([string]$Said, [string]$Pw, [string]$Do)
+# Start-Process hands the administrator's environment down.
+$home1 = "C:\Users\$([Environment]::UserName)"
+$env:USERPROFILE = $home1; $env:APPDATA = "$home1\AppData\Roaming"; $env:LOCALAPPDATA = "$home1\AppData\Local"; $env:TEMP = "$home1\AppData\Local\Temp"; $env:TMP = $env:TEMP
 $Bin = 'C:\lab\smb'; $Out = 'C:\lab\smb\out'
 $env:PSModulePath = "$PSHOME\Modules;C:\Program Files\PowerShell\Modules;$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
 function Say($t) { ($t | Out-String).TrimEnd() | Out-File -LiteralPath $Said -Append -Encoding utf8 }
@@ -194,7 +197,7 @@ try {
           $so = Start-Process "$prog\soffice.exe" '--headless --norestore --nologo --nofirststartwizard --nodefault --accept="socket,host=127.0.0.1,port=2002;urp;"' -PassThru
           $ErrorActionPreference = 'Continue'
           $r = & "$prog\python.exe" 'C:\lab\smb\office.py' 'X:' 'C:\lab\share' "$Bin\labtool.exe" 'C:\lab\work\needles.txt' ([IO.Path]::GetTempPath().TrimEnd('\')) "$env:APPDATA\LibreOffice" 2>&1
-          Say $r; Say "office.py exited $LASTEXITCODE"
+          Say $r; Say "office.py exited $LASTEXITCODE"; Say "soffice: ended $($so.HasExited) $(if ($so.HasExited) { $so.ExitCode })"
           Get-Process soffice, soffice.bin -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep 3; Say '== the disk after LibreOffice was ended by force'; Say (Ask 'scan ended')
         }

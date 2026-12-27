@@ -37,7 +37,14 @@ function Admin([string]$What) {
     '^workstation$' { Restart-Service LanmanWorkstation -Force -WarningAction SilentlyContinue; "LanmanWorkstation: $((Get-Service LanmanWorkstation).Status)" }
     '^scan (.+)$' {
       $dirs = 'C:\Windows\CSC', 'C:\Users\labother\AppData\Local\Temp', 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp', 'C:\Users\labother\AppData\Roaming\LibreOffice'
-      $r = & "$Bin\labtool.exe" scan -label $Matches[1] -needles C:\lab\work\needles.txt @dirs | ConvertFrom-Json
+      # C:\Windows\CSC is closed to administrators too: scanned as SYSTEM.
+      $line = "scan -label $($Matches[1] -replace ' ', '-') -needles C:\lab\work\needles.txt $($dirs -join ' ')"
+      Remove-Item C:\lab\scan.json -ErrorAction SilentlyContinue
+      [void](Register-ScheduledTask -TaskName labscan -Force -User SYSTEM -RunLevel Highest -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument "/c $Bin\labtool.exe $line > C:\lab\scan.json"))
+      Start-ScheduledTask labscan; Start-Sleep 2
+      foreach ($i in 1..120) { if ((Get-ScheduledTask labscan).State -ne 'Running') { break }; Start-Sleep 1 }
+      $r = Get-Content C:\lab\scan.json -Raw | ConvertFrom-Json
+      "offline files: service $((Get-Service CscService -ErrorAction SilentlyContinue).Status)"
       $r.files.PSObject.Properties | ForEach-Object { "$(if ($_.Value -lt 0) { 'no such folder' } else { "$($_.Value) files" }): $($_.Name)" }
       foreach ($h in $r.hits) { "FOUND $($h.needle)  $($h.how)  $($h.path)  $($h.size) bytes" }
       if (-not $r.hits.Count) { 'nothing found' }

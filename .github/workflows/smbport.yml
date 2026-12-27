@@ -26,9 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-11-arm]
-        do: [connect, reconnect, EnableAlternativePorts, BlockNTLM, behave, slow]
-        include:
-          - { os: windows-2025, do: connect }
+        do: [office, traces]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:

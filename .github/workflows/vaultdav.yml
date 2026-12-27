@@ -11,7 +11,7 @@ name: Vault over WebDAV
 on:
   push:
     branches: [measure/vault-webdav]
-    paths: [vaultdav/client.ps1, vaultdav/other.ps1, vaultdav/office.ps1, vaultdav/traces.ps1]
+    paths: [vaultdav/client.ps1, vaultdav/other.ps1, vaultdav/office.ps1, vaultdav/traces.ps1, vaultdav/more.ps1]
 
 permissions:
   contents: read
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [client, office, traces]
+        what: [more, office]
     # Windows Server has no WebClient until a feature is installed and the
     # computer restarted; this image is Windows 11.
     runs-on: windows-11-arm
