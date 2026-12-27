@@ -163,6 +163,11 @@ try {
               Start-Sleep 2; PutDirect $n $b; SeenAfter "X:\$n" (Sha $b)
             }
           }
+          Try1 'a new file on the server, opened by its name: never asked for, and asked for just before' {
+            [void][IO.Directory]::GetFiles('X:\')
+            [IO.File]::WriteAllText('C:\lab\share\new1.txt', 'n'); "never asked for: $(ReadsWithin 'X:\new1.txt' 90)"
+            [void][IO.File]::Exists('X:\new2.txt'); [IO.File]::WriteAllText('C:\lab\share\new2.txt', 'n'); "asked for just before: $(ReadsWithin 'X:\new2.txt' 90)"
+          }
           Try1 'the notice Explorer lives on: a file made, changed, deleted on the server' {
             [void](New-Item -ItemType Directory C:\lab\share\watched)
             $w = [IO.FileSystemWatcher]::new('X:\watched'); $w.NotifyFilter = 'FileName, LastWrite, Size'

@@ -105,6 +105,10 @@ def url(path):
 def put(name, path):
     if not HTTP:
         shutil.copyfile(path, os.path.join(addr, name))
+        t = time.time()
+        while time.time() - t < 90 and not os.path.exists(drive + "\\" + name):
+            time.sleep(0.2)
+        say(name, "put into the folder, there on the drive after %.1f s" % (time.time() - t))
         return
     with open(path, "rb") as f:
         urllib.request.urlopen(urllib.request.Request(addr + name, data=f.read(), method="PUT")).read()
