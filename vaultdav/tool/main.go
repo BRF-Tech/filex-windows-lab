@@ -71,6 +71,10 @@ type line struct {
 	Overwrite   string `json:"overwrite,omitempty"`
 	Destination string `json:"destination,omitempty"`
 	Agent       string `json:"agent,omitempty"`
+	NoneMatch   string `json:"none_match,omitempty"`
+	Since       string `json:"since,omitempty"`
+	ETag        string `json:"etag,omitempty"`
+	Modified    string `json:"modified,omitempty"`
 }
 
 type recorder struct {
@@ -146,6 +150,7 @@ func proxy(args []string) {
 			At: start.Format("15:04:05.000"), Method: r.Method, Path: short(r.URL.Path), Length: r.ContentLength,
 			If: r.Header.Get("If"), LockToken: r.Header.Get("Lock-Token"), Timeout: r.Header.Get("Timeout"),
 			Depth: r.Header.Get("Depth"), Overwrite: r.Header.Get("Overwrite"), Agent: r.UserAgent(),
+			NoneMatch: r.Header.Get("If-None-Match"), Since: r.Header.Get("If-Modified-Since"),
 		}
 		if d, err := url.Parse(r.Header.Get("Destination")); err == nil && d.Path != "" {
 			l.Destination = short(d.Path)
@@ -167,6 +172,7 @@ func proxy(args []string) {
 			p.ServeHTTP(rec, r)
 		}
 		l.Status, l.Answered, l.Granted, l.Ms = rec.status, rec.n, rw.Header().Get("Lock-Token"), time.Since(start).Milliseconds()
+		l.ETag, l.Modified = rw.Header().Get("ETag"), rw.Header().Get("Last-Modified")
 		put(l)
 	})))
 }

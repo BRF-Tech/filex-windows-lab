@@ -1,0 +1,63 @@
+# Refused saves: what a program on a mapped drive is told, and what is in the
+# document afterwards, when a published filex does not take a save. The drive is
+# the server's own /dav or `filex vault mount`. A measurement: a refusal is a
+# result and does not fail the job. Office's order of file operations is made
+# with the same Win32 calls and is not a measurement of Office.
+name: Refused saves
+
+on:
+  push:
+    branches: [measure/vault-webdav]
+    paths: [vaultdav/refused.ps1]
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "0"
+  FILEX_RELEASE: v0.75.0
+
+jobs:
+  measure:
+    name: ${{ matrix.what }}, windows-11-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [limits, rights, names, gone, vault, twice]
+    # Windows Server has no WebClient until a feature is installed and the
+    # computer restarted; this image is Windows 11.
+    runs-on: windows-11-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: filex, mkvault, labtool
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force C:\lab\bin | Out-Null
+          go build -trimpath -o C:\lab\bin\labtool.exe ./vaultdav/tool
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go build -C backend -trimpath -o C:\lab\bin\mkvault.exe ./cmd/mkvault
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release download $env:FILEX_RELEASE -R BRF-Tech/filex -p filex-windows-arm64.exe -p checksums.txt -D C:\lab\bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item C:\lab\bin\filex-windows-arm64.exe C:\lab\bin\filex.exe
+          "sha256 $((Get-FileHash C:\lab\bin\filex.exe).Hash.ToLower())"
+          C:\lab\bin\filex.exe --version
+      - name: ${{ matrix.what }}
+        shell: pwsh
+        run: |
+          ./vaultdav/refused.ps1 -Bin C:\lab\bin -Out "$env:GITHUB_WORKSPACE\out" -Part ${{ matrix.what }}
+      - name: keep logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: refused-${{ matrix.what }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30

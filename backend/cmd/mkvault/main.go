@@ -30,6 +30,10 @@ func main() {
 	}
 	pw := os.Getenv("LAB_SECRET")
 	made := must(e2edecrypt.CreateFolder(pw, e2edecrypt.CreateOptions{}))
+	if os.Getenv("LAB_FOLDER") != "" { // only an ordinary encrypted folder's key file
+		must(os.Stdout.Write(made.Marker))
+		return
+	}
 	var kf map[string]any
 	if err := json.Unmarshal(made.Marker, &kf); err != nil {
 		log.Fatal(err)

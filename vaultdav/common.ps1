@@ -131,6 +131,22 @@ function Step([string]$Name, [scriptblock]$Body, [switch]$Quiet) {
 }
 
 # ---- the server, the vault, the mount ---------------------------------------
+# The server, started (again) with the same settings; each start has its own log.
+function Serve {
+  $script:serves++
+  $n = if ($serves -gt 1) { "$serves" } else { '' }
+  foreach ($k in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $serverEnv[$k]) }
+  $serve = Start-Process "$Bin\filex.exe" 'serve' -PassThru -NoNewWindow -RedirectStandardOutput "$Out\server$n.stdout" -RedirectStandardError "$Out\server$n.stderr"
+  foreach ($k in $serverEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) }
+  $procs.Add($serve); $script:serve = $serve
+  $up = $false
+  foreach ($i in 1..90) {
+    if ($serve.HasExited) { throw 'filex serve ended; see server.stderr' }
+    try { $up = (Invoke-WebRequest 'http://127.0.0.1:18080/healthz' -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode -eq 200 } catch { $up = $false }
+    if ($up) { break }; Start-Sleep 1
+  }
+  if (-not $up) { throw 'no /healthz 200 within 90 s' }
+}
 function StartLab {
   $script:pw = 'Wd' + [guid]::NewGuid().ToString('N') + '9z'
   $script:vaultPw = 'Va' + [guid]::NewGuid().ToString('N') + '7q'
@@ -140,17 +156,8 @@ function StartLab {
     FILEX_SECRET_KEY = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
     FILEX_DEFAULT_STORAGE_DRIVER = 'local'; FILEX_DEFAULT_STORAGE_NAME = 'docs'; FILEX_DEFAULT_STORAGE_PATH = $store
   }
-  foreach ($k in $e.Keys) { [Environment]::SetEnvironmentVariable($k, $e[$k]) }
-  $serve = Start-Process "$Bin\filex.exe" 'serve' -PassThru -NoNewWindow -RedirectStandardOutput "$Out\server.stdout" -RedirectStandardError "$Out\server.stderr"
-  foreach ($k in $e.Keys) { [Environment]::SetEnvironmentVariable($k, $null) }
-  $procs.Add($serve)
-  $up = $false
-  foreach ($i in 1..90) {
-    if ($serve.HasExited) { throw 'filex serve ended; see server.stderr' }
-    try { $up = (Invoke-WebRequest 'http://127.0.0.1:18080/healthz' -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode -eq 200 } catch { $up = $false }
-    if ($up) { break }; Start-Sleep 1
-  }
-  if (-not $up) { throw 'no /healthz 200 within 90 s' }
+  $script:serverEnv = $e; $script:serves = 0
+  Serve
   $script:s = $null
   $login = Invoke-RestMethod 'http://127.0.0.1:18080/api/auth/login' -Method Post -ContentType 'application/json' -SessionVariable ws -Body (@{ email = 'admin@example.com'; password = $pw } | ConvertTo-Json)
   $env:FILEX_URL = 'http://127.0.0.1:18080'; $env:FILEX_TOKEN = $login.token
