@@ -251,26 +251,30 @@ function InVault([string]$Name) {
   $f = Get-ChildItem $dir -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -EQ $Name | Select-Object -First 1
   if ($f) { , [IO.File]::ReadAllBytes($f.FullName) } else { $null }
 }
-function VaultOne([string]$Case, [string]$How, [scriptblock]$On, [scriptblock]$OffBeforeEnd, [scriptblock]$OffAfterEnd, [int]$Wait = 15, [string]$When = 'from the start') {
-  Step "vault mount: $Case, $When, $How" {
+function VaultOne([string]$Case, [string]$How, [scriptblock]$On, [scriptblock]$OffBeforeEnd, [scriptblock]$OffAfterEnd, [int]$Wait = 15, [switch]$Fresh) {
+  Step "vault mount: $Case, the write lock $(if ($Fresh) { 'not held yet' } else { 'held' }), $How" {
     $script:no++; $doc = "report$no.docx"; $old = Docx 'as it was' 40; $new = Docx 'as it was saved' 60
     MountVault
     # the lock of a mount that ended without the server runs out by itself
     foreach ($i in 1..30) { try { PutDirect $doc $old; break } catch { if ($i -eq 30) { throw }; Start-Sleep 5 } }
     Start-Sleep 8
     [void](Get-Item "Z:\$doc"); [void](New-Item -ItemType Directory "Z:\d$no"); Start-Sleep 6
-    if ($When -eq 'from the start') { & $On }
-    $w = if ($When -ne 'from the start') { $On } else { $null }
-    Save $How 'Z:' $doc $new $w
+    if ($Fresh) { EndMount; MountVault; [void](Get-Item "Z:\$doc") }
+    & $On
+    Save $How 'Z:' $doc $new
     "calls: $($calls -join ' / ')"; "program: $(if ($stop) { 'TOLD' } else { 'NOT TOLD' })"
     Start-Sleep $Wait
-    $a = Dav GET $doc $null; "document in the mount: $(if ($a.status -ne 200) { "status $($a.status)" } else { What $a.body $old $new })"
+    "document in the mount: $(try { $a = Dav GET $doc $null; if ($a.status -ne 200) { "status $($a.status)" } else { What $a.body $old $new } } catch { $_.Exception.GetBaseException().Message })"
     if ($OffBeforeEnd) { & $OffBeforeEnd; Start-Sleep 20 }
     EndMount
     if ($OffAfterEnd) { & $OffAfterEnd }
     $b = InVault $doc; "document in the vault afterwards: $(if ($null -eq $b) { 'NOT THERE' } else { What $b $old $new })"
-    'what the mount said:'; (Get-Content $mountLog | Where-Object { $_ -match 'cannot|warning|Not saved|lost|read-only|broken|took over|: ' } | Where-Object { $_ -notmatch 'http://127' } | Select-Object -Unique -First 25) -replace $secret, '<secret>'
+    'what the mount said:'
+    Get-Content $mountLog | ForEach-Object { $_ -replace '^\S+ ', '' -replace 'id=[0-9a-f]+', 'id=..' } | Where-Object { $_ -match 'cannot|warning: comm|warning: HTTP|ot saved|lost|read-only|broken|took over|Saved|committed' } | Group-Object | ForEach-Object { "$($_.Count) x $($_.Name)" }
   } -Quiet
+  if ($serve.HasExited) { Serve }
+  if (-not $mount.HasExited) { EndMount }
+  Quota -1; ReadOnly $false; Level 'editor'; NoRule; Except @{}
 }
 
 # ---- two versions within one second ----------------------------------------------
@@ -311,7 +315,7 @@ function ThroughWindows([string]$Name, [string]$Drive, [scriptblock]$Put, [int]$
 
 try {
   StartTwo
-  if ($Part -ne 'vault') { MapServer }
+  if ($Part -notlike 'vault*') { MapServer }
   switch ($Part) {
     'limits' { Direct 'quota full', 'largest file 50000 bytes', 'locked by somebody else' }
     'rights' { Direct 'read-only storage', 'viewer only', 'may not change files', 'may not add files' }
@@ -346,18 +350,50 @@ try {
         }
       }
     }
-    'vault' {
+    'vault-held' {
       foreach ($how in 'renames', 'in place') {
         VaultOne 'quota full until the mount ends' $how { Quota 10000 } $null { Quota -1 }
         VaultOne 'quota full, then room again' $how { Quota 10000 } { Quota -1 } $null
         VaultOne 'largest file 50000 bytes' $how { Rule @{ max_upload_bytes = 50000 } } $null { NoRule }
         VaultOne 'read-only storage' $how { ReadOnly $true } $null { ReadOnly $false }
         VaultOne 'viewer only' $how { Level 'viewer' } $null { Level 'editor' }
-        VaultOne 'may not change files' $how { Except @{ 'files.modify' = 'deny' } } $null { Except @{} }
+        VaultOne 'the write lock broken by the owner' $how { [void](Api POST '/api/files/e2e/vault/lock/break' @{ path = 'docs://Vault' }) } $null $null 20
+      }
+    }
+    'vault-gone' {
+      foreach ($how in 'renames', 'in place') {
         VaultOne 'the server gone for 20 s' $how { StopServer } { Serve } $null 20
         VaultOne 'the server gone for 80 s' $how { StopServer } { Serve } $null 80
         VaultOne 'the server gone when the mount ends' $how { StopServer } $null { Serve } 10
-        VaultOne 'the write lock broken by the owner' $how { [void](Api POST '/api/files/e2e/vault/lock/break' @{ path = 'docs://Vault' }) } $null $null 20
+      }
+    }
+    'vault-fresh' {
+      foreach ($how in 'renames', 'in place', 'copy') {
+        VaultOne 'quota full until the mount ends' $how { Quota 10000 } $null { Quota -1 } -Fresh
+        VaultOne 'read-only storage' $how { ReadOnly $true } $null { ReadOnly $false } -Fresh
+        VaultOne 'viewer only' $how { Level 'viewer' } $null { Level 'editor' } -Fresh
+        VaultOne 'somebody else writes in the vault' $how { $script:theirs = Api POST '/api/files/e2e/vault/lock' @{ path = 'docs://Vault'; client = 'web'; label = 'another computer' }; "their lock: $(($theirs | Get-Member -MemberType NoteProperty).Name -join ', ')" } $null { [void](Api POST '/api/files/e2e/vault/lock/break' @{ path = 'docs://Vault' }) } -Fresh
+      }
+    }
+    # What is left of the old content when the save is repeated, and whether it
+    # can be had back while the quota is still full.
+    'again' {
+      foreach ($keep in 'as published', 'FILEX_VERSIONS_ON_OVERWRITE=0') {
+        if ($keep -ne 'as published') { $script:serverEnv['FILEX_VERSIONS_ON_OVERWRITE'] = '0'; StopServer; Serve }
+        foreach ($how in $hows) {
+          Step "quota full, three saves in a row, versions $keep, $how" {
+            $script:no++; $dir = "a$no"; $doc = 'report.docx'; $old = Docx 'as it was' 40
+            Must (As alice MKCOL "docs/$dir" $null); Must (As alice PUT "docs/$dir/$doc" $old); [void](Get-Item "W:\docs\$dir\$doc")
+            Quota 10000
+            foreach ($k in 1..3) { $new = Docx "save $k" 60; Save $how "W:\docs\$dir" $doc $new; "save ${k}: $(if ($stop) { "TOLD: $($calls[-1])" } else { 'NOT TOLD' })"; Start-Sleep 2 }
+            $a = As admin GET "docs/$dir/$doc" $null; "document: $(if ($a.status -ne 200) { "status $($a.status)" } else { What $a.body $old $new })"
+            "folder: $(((Api GET "/api/files/manager?action=index&path=$([uri]::EscapeDataString("docs://$dir"))").files | ForEach-Object { "$($_.basename) $($_.size)" }) -join ', ')"
+            "with the quota still full: $(Back $dir $doc $old)"
+            Quota -1
+            "with room again: $(Back $dir $doc $old)"
+          } -Quiet
+          Quota -1
+        }
       }
     }
     'twice' {
