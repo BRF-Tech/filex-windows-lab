@@ -2,6 +2,8 @@
 # address another account's vault is served at, and what it may change in
 # Windows' WebDAV client. Windows PowerShell 5.1.
 param([string]$Out, [string]$Do, [string]$Port, [string]$Secret = '', [string]$Carrier = '0')
+# PowerShell 7 hands its own module path down; 5.1 finds nothing there.
+$env:PSModulePath = "$PSHOME\Modules"
 $say = New-Object System.Collections.ArrayList
 function Say([string]$t) { [void]$say.Add($t) }
 function Ask([string]$Method, [string]$Path) {

@@ -1,55 +1,87 @@
-# Can an ordinary account map a drive from an SMB server on this computer that
-# listens on another port than 445 (`net use X: \\127.0.0.1\share /TCPPORT:n`)?
-# The server is impacket's smbserver, a laboratory server and nothing filex
-# ships: what it does with locks and names is its own, not SMB's.
-param([Parameter(Mandatory)][string]$Out)
+# Windows' SMB client on a server of this computer that listens on another port
+# than 445 (`net use X: \\127.0.0.1\SHARE /TCPPORT:n`), used by an ordinary
+# account: not an administrator, not in the Administrators group, no elevated
+# token. This script is run by the runner's administrator; it starts the server
+# and the ordinary account's script (smbuser.ps1), and does for it what needs an
+# administrator (Ask), so that the two are never mixed up.
+param([Parameter(Mandatory)][string]$Bin, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$Do, [string]$Msi = '')
 $ErrorActionPreference = 'Continue'
-New-Item -ItemType Directory -Force $Out, C:\lab\share, C:\lab\smb | Out-Null
+New-Item -ItemType Directory -Force $Out, C:\lab\share, C:\lab\smb, C:\lab\ask, C:\lab\work, C:\lab\data, C:\lab\store | Out-Null
 $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-"$((Get-CimInstance Win32_OperatingSystem).Caption) $($v.DisplayVersion) build $($v.CurrentBuild).$($v.UBR)"
-'--- net use knows /TCPPORT:'
-(net help use 2>&1 | Out-String) -split "`r?`n" | Where-Object { $_ -match 'PORT|QUIC' }
-"New-SmbMapping -TcpPort: $((Get-Command New-SmbMapping).Parameters.ContainsKey('TcpPort'))"
-'--- the client as installed'
-Get-SmbClientConfiguration | Format-List RequireSecuritySignature, EnableSecuritySignature, EnableInsecureGuestLogons, BlockNTLM, EnableAlternativePorts, *Port*, Smb2DialectM* | Out-String
-
-python -m pip install --quiet --disable-pip-version-check impacket 2>&1 | Out-String
-python -m pip list 2>$null | Select-String impacket | Out-String
+$title = "$((Get-CimInstance Win32_OperatingSystem).Caption) $($v.DisplayVersion) build $($v.CurrentBuild).$($v.UBR)"
+$title
 $opw = 'Ot' + [guid]::NewGuid().ToString('N').Substring(0, 10) + '!7q'
-net user labother $opw /add /y | Out-Null
-icacls C:\lab\smb /grant 'labother:(OI)(CI)M' | Out-Null
-Copy-Item "$PSScriptRoot\smbuser.ps1" C:\lab\smb\
-$other = [pscredential]::new('labother', (ConvertTo-SecureString $opw -AsPlainText -Force))
-$env:LAB_SMB_PW = 'Sm' + [guid]::NewGuid().ToString('N').Substring(0, 12)
-$srv = @()
-foreach ($x in @(4455, 'password'), @(4456, 'guest')) {
-  $srv += Start-Process python "`"$PSScriptRoot\smbsrv.py`" $($x[0]) $($x[1]) C:\lab\share" -PassThru -NoNewWindow -RedirectStandardOutput "$Out\smb-$($x[1]).stdout" -RedirectStandardError "$Out\smb-$($x[1]).stderr"
+foreach ($u in 'labother', 'labthird') { net user $u $opw /add /y | Out-Null }
+'--- the Administrators group'; net localgroup Administrators
+icacls C:\lab /grant 'labother:(OI)(CI)M' | Out-Null
+Copy-Item "$PSScriptRoot\*.ps1", "$PSScriptRoot\*.py" C:\lab\smb\
+$env:LAB_SMB_PW = 'Sm' + [guid]::NewGuid().ToString('N').Substring(0, 14)
+$servers = @{}
+function Serve([int]$Port, [string]$More = '') {
+  $servers[$Port] = Start-Process "$Bin\smbd.exe" "-listen 127.0.0.1:$Port -dir C:\lab\share $More" -PassThru -NoNewWindow -RedirectStandardOutput "$Out\smbd-$Port.stdout" -RedirectStandardError "$Out\smbd-$Port-$([guid]::NewGuid().ToString('N').Substring(0,4)).log"
+  Start-Sleep 2
+  if ($servers[$Port].HasExited) { "the server on $Port ended" }
 }
-Start-Sleep 8
-Get-NetTCPConnection -State Listen -LocalPort 445, 4455, 4456 -ErrorAction SilentlyContinue | Format-Table LocalAddress, LocalPort, OwningProcess | Out-String
-
-$summary = @("### SMB on another port, $((Get-CimInstance Win32_OperatingSystem).Caption) $($v.DisplayVersion)", '', '```')
-function AsOther([string]$Title, [int]$Port, [string]$User, [string]$Pw, [int]$Seconds = 420) {
+function Halt([int]$Port) { if ($servers[$Port] -and -not $servers[$Port].HasExited) { Stop-Process -Id $servers[$Port].Id -Force; Start-Sleep 1 } }
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation'
+function Admin([string]$What) {
+  switch -Regex ($What) {
+    '^connections$' { Get-SmbConnection | Format-List ServerName, ShareName, Dialect, Signed, Encrypted, UserName, Credential | Out-String }
+    '^events$' { foreach ($l in 'Connectivity', 'Security') { Get-WinEvent -LogName "Microsoft-Windows-SmbClient/$l" -MaxEvents 6 -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne 30810 -and $_.Id -ne 30811 } | ForEach-Object { "$($_.Id) $(($_.Message -replace '\s+', ' '))" } } }
+    '^halt (\d+)$' { Halt ([int]$Matches[1]); 'stopped' }
+    '^serve (\d+)$' { Serve ([int]$Matches[1]); 'started' }
+    '^policy (\w+) (\d|off)$' {
+      if ($Matches[2] -eq 'off') { Remove-ItemProperty $policy $Matches[1] -ErrorAction SilentlyContinue } else { [void](New-Item $policy -Force); Set-ItemProperty $policy $Matches[1] ([int]$Matches[2]) -Type DWord }
+      "$($Matches[1]): $((Get-ItemProperty $policy -ErrorAction SilentlyContinue).($Matches[1]))"
+    }
+    '^workstation$' { Restart-Service LanmanWorkstation -Force; "LanmanWorkstation: $((Get-Service LanmanWorkstation).Status)" }
+    '^scan (.+)$' {
+      $dirs = 'C:\Windows\CSC', 'C:\Users\labother\AppData\Local\Temp', 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp', 'C:\Users\labother\AppData\Roaming\LibreOffice'
+      $r = & "$Bin\labtool.exe" scan -label $Matches[1] -needles C:\lab\work\needles.txt @dirs | ConvertFrom-Json
+      $r.files.PSObject.Properties | ForEach-Object { "$(if ($_.Value -lt 0) { 'no such folder' } else { "$($_.Value) files" }): $($_.Name)" }
+      foreach ($h in $r.hits) { "FOUND $($h.needle)  $($h.how)  $($h.path)  $($h.size) bytes" }
+      if (-not $r.hits.Count) { 'nothing found' }
+      $r.unreadable | Select-Object -First 10 | ForEach-Object { "not readable: $_" }
+    }
+    default { "unknown: $What" }
+  }
+}
+function AsUser([string]$Name, [string]$Script, [string]$Arguments, [int]$Minutes) {
+  $cred = [pscredential]::new($Name, (ConvertTo-SecureString $opw -AsPlainText -Force))
   $o = "C:\lab\smb\out-$([guid]::NewGuid().ToString('N')).txt"
-  $p = Start-Process powershell.exe "-NoProfile -ExecutionPolicy Bypass -File C:\lab\smb\smbuser.ps1 -Out $o -Port $Port -User $User -Pw $Pw" -Credential $other -WorkingDirectory C:\lab\smb -PassThru -WindowStyle Hidden
-  if (-not $p.WaitForExit($Seconds * 1000)) { Stop-Process -Id $p.Id -Force; "did not end in $Seconds s" }
-  $t = if (Test-Path $o) { Get-Content $o -Raw } else { "no answer (exit $($p.ExitCode))" }
-  "`n== $Title`n$t"
-  $script:summary += "== $Title", $t
+  $p = Start-Process pwsh "-NoProfile -ExecutionPolicy Bypass -File $Script -Said $o -Pw $env:LAB_SMB_PW $Arguments" -Credential $cred -WorkingDirectory C:\lab\smb -PassThru -WindowStyle Hidden
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  while (-not $p.HasExited -and $t.Elapsed.TotalMinutes -lt $Minutes) {
+    foreach ($q in Get-ChildItem C:\lab\ask\*.ask -ErrorAction SilentlyContinue) {
+      $w = ([IO.File]::ReadAllText($q.FullName)).Trim(); Remove-Item $q.FullName
+      $a = try { (Admin $w | Out-String).Trim() } catch { "error: $($_.Exception.Message)" }
+      [IO.File]::WriteAllText("$($q.FullName).tmp", $a); Move-Item "$($q.FullName).tmp" ($q.FullName -replace '\.ask$', '.answer')
+    }
+    Start-Sleep -Milliseconds 200
+  }
+  if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; "did not end in $Minutes minutes" }
+  if (Test-Path $o) { Get-Content $o -Raw } else { "no answer (exit $($p.ExitCode))" }
 }
-AsOther 'an ordinary account, a user name and a password, Windows as installed' 4455 'lab' $env:LAB_SMB_PW
-AsOther 'an ordinary account, guest, Windows as installed' 4456 'nobody' '-'
-Set-SmbClientConfiguration -RequireSecuritySignature $false -Force -Confirm:$false
-AsOther 'the same with a password after an administrator stopped requiring signatures' 4455 'lab' $env:LAB_SMB_PW
-Set-SmbClientConfiguration -EnableInsecureGuestLogons $true -Force -Confirm:$false
-AsOther 'guest after an administrator also allowed insecure guest logons' 4456 'nobody' '-'
-'--- the client''s own errors'
-foreach ($l in 'Microsoft-Windows-SmbClient/Connectivity', 'Microsoft-Windows-SmbClient/Security') {
-  Get-WinEvent -LogName $l -MaxEvents 12 -ErrorAction SilentlyContinue | ForEach-Object { "[$l] $($_.Id) $(($_.Message -replace '\s+', ' '))" }
+
+Copy-Item "$Bin\labtool.exe" C:\lab\smb\
+$before = if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) { Get-MpComputerStatus -ErrorAction SilentlyContinue }
+"Defender: antivirus $($before.AntivirusEnabled), real time $($before.RealTimeProtectionEnabled)"
+if ($Do -eq 'office') {
+  $sig = Get-AuthenticodeSignature $Msi
+  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Document Foundation') { throw 'the installer is not signed by The Document Foundation' }
+  $i = Start-Process msiexec "/i `"$Msi`" /qn /norestart" -PassThru -Wait; "msiexec: $($i.ExitCode)"
 }
-$srv | ForEach-Object { if (-not $_.HasExited) { Stop-Process -Id $_.Id -Force } }
-net user labother /delete | Out-Null
-foreach ($n in 'password', 'guest') { "--- server log, $n"; Get-Content "$Out\smb-$n.stdout", "$Out\smb-$n.stderr" -ErrorAction SilentlyContinue | Select-Object -First 60 }
-$summary += '```'
-if ($env:GITHUB_STEP_SUMMARY) { $summary | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+if ($Do -ne 'old') { Serve 4455 "-capture $Out\capture"; Serve 4456 '-slow 180s' }
+$text = AsUser 'labother' 'C:\lab\smb\smbuser.ps1' "-Do $Do" 60
+if ($Do -eq 'connect') {
+  icacls C:\lab\smb /grant 'labthird:(OI)(CI)M' | Out-Null
+  $text += "`n#### another ordinary account, without the password`n" + (AsUser 'labthird' 'C:\lab\smb\smbuser.ps1' '-Do third' 5)
+}
+$text
+if (Get-Command Get-MpThreatDetection -ErrorAction SilentlyContinue) { "Defender's detections: $(@(Get-MpThreatDetection -ErrorAction SilentlyContinue).Count)" }
+if ($Do -eq 'behave') { "`n--- what the server was asked for the first document"; Get-ChildItem "$Out\capture\*.log" -ErrorAction SilentlyContinue | ForEach-Object { Select-String -Path $_ -Pattern 'word-x|~WR' | Select-Object -First 90 | ForEach-Object Line } }
+$servers.Keys | ForEach-Object { Halt $_ }
+Remove-Item "$Out\capture\*.pcap" -ErrorAction SilentlyContinue
+$text | Set-Content "$Out\$Do.txt"
+if ($env:GITHUB_STEP_SUMMARY) { @("### SMB on another port: $Do, $title", '', '```', $text, '```') | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
 exit 0

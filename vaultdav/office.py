@@ -1,15 +1,16 @@
 # LibreOffice, with its window, on documents that are on the mounted vault: open,
 # change, save five times, close, open again. Run with LibreOffice's own Python.
 #
-#   python office.py <drive, like Y:> <the mount's address> <labtool> <needles> <scan dir>...
-import datetime, hashlib, io, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, zipfile
+#   python office.py <drive, like Y:> <the mount's address, or the served folder> <labtool> <needles> <scan dir>...
+import datetime, hashlib, io, os, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, zipfile
 
 import uno
 from com.sun.star.beans import PropertyValue
 
 drive, addr, labtool, needles = sys.argv[1:5]
 scan_dirs = sys.argv[5:]
-work = r"C:\lab\work"
+HTTP = addr.startswith("http")  # else the folder the server serves
+work = os.environ.get("LAB_WORK", r"C:\lab\work")
 tag = os.environ["LAB_TAG"]
 FILTERS = {"docx": "MS Word 2007 XML", "xlsx": "Calc MS Excel 2007 XML", "pptx": "Impress MS PowerPoint 2007 XML"}
 FACTORY = {"docx": "swriter", "xlsx": "scalc", "pptx": "simpress"}
@@ -20,6 +21,10 @@ def say(*a):
 
 
 def mark(name):
+    if not HTTP:
+        with open(os.path.join(work, "marks.txt"), "a") as f:
+            f.write(datetime.datetime.now().strftime("%H:%M:%S.%f") + " " + name + chr(10))
+        return
     urllib.request.urlopen("http://127.0.0.1:18091/__mark?name=" + urllib.parse.quote(name)).read()
 
 
@@ -28,6 +33,12 @@ def prop(**kw):
 
 
 def held(name):
+    if not HTTP:
+        try:
+            with open(os.path.join(addr, name), "rb") as f:
+                return f.read()
+        except OSError as e:
+            return str(e).encode()
     try:
         with urllib.request.urlopen(addr + urllib.parse.quote(name)) as r:
             return r.read()
@@ -91,6 +102,9 @@ def url(path):
 
 
 def put(name, path):
+    if not HTTP:
+        shutil.copyfile(path, os.path.join(addr, name))
+        return
     with open(path, "rb") as f:
         urllib.request.urlopen(urllib.request.Request(addr + name, data=f.read(), method="PUT")).read()
 
@@ -154,12 +168,14 @@ for kind in ("docx", "xlsx", "pptx"):
         scan("libre.docx changed, not saved, autosave has run")
         d.store()
     # The document changed elsewhere while it is open here for writing.
-    r = urllib.request.Request(addr + name, data=b"x", method="PUT")
-    try:
-        code = urllib.request.urlopen(r).status
-    except urllib.error.HTTPError as e:
-        code = e.code
-    say(name, "written by somebody else while it is open: status", code)
+    code = 999
+    if HTTP:
+        r = urllib.request.Request(addr + name, data=b"x", method="PUT")
+        try:
+            code = urllib.request.urlopen(r).status
+        except urllib.error.HTTPError as e:
+            code = e.code
+        say(name, "written by somebody else while it is open: status", code)
     mark("%s: close" % name)
     d.close(True)
     time.sleep(4)
@@ -173,6 +189,19 @@ for kind in ("docx", "xlsx", "pptx"):
             d.close(True)
     say("RESULT", name, "%d of 5 saves whole" % good)
     time.sleep(3)
+
+# A presentation of more than 60 MB (a picture that does not compress).
+if not HTTP:
+    name = "libre-large.pptx"
+    local = os.path.join(work, name)
+    shutil.copyfile(os.path.join(work, "libre.pptx"), local)
+    with zipfile.ZipFile(local, "a", zipfile.ZIP_STORED) as z:
+        z.writestr("ppt/media/padding.bin", os.urandom(66000000))
+    put(name, local)
+    t = time.time()
+    d = desktop.loadComponentFromURL(url(drive + "\\" + name), "_blank", 0, prop(Hidden=True))
+    say(name, "%d bytes, opened in %.1f s" % (os.path.getsize(local), time.time() - t))
+    d.close(True)
 
 # Changed elsewhere, then opened again.
 name = "libre-fresh.docx"

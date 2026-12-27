@@ -3,12 +3,16 @@
 //	labtool proxy  a logging proxy in front of `filex vault mount`
 //	labtool run    starts a program, stamps its log lines, ends it with Ctrl-Break
 //	labtool scan   looks for known plaintext in the directories it is given
+//	labtool gen    writes a file of -mb megabytes and prints its SHA-256
+//	labtool sum    prints a file's SHA-256
 package main
 
 import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,7 +35,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("labtool proxy|run|scan")
+		log.Fatal("labtool proxy|run|scan|gen|sum")
 	}
 	switch os.Args[1] {
 	case "proxy":
@@ -40,8 +44,12 @@ func main() {
 		run(os.Args[2:])
 	case "scan":
 		scan(os.Args[2:])
+	case "gen":
+		gen(os.Args[2:])
+	case "sum":
+		fmt.Println(sum(os.Args[2]))
 	default:
-		log.Fatal("labtool proxy|run|scan")
+		log.Fatal("labtool proxy|run|scan|gen|sum")
 	}
 }
 
@@ -328,4 +336,50 @@ func scan(args []string) {
 		})
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(res)
+}
+
+// ---- gen, sum ----
+
+func gen(args []string) {
+	f := flag.NewFlagSet("gen", flag.ExitOnError)
+	mb := f.Int64("mb", 1, "millions of bytes")
+	seed := f.String("seed", "", "")
+	_ = f.Parse(args)
+	key := sha256.Sum256([]byte(*seed))
+	b, err := aes.NewCipher(key[:])
+	if err != nil {
+		log.Fatal(err)
+	}
+	w, err := os.Create(f.Arg(0))
+	if err != nil {
+		log.Fatal(err)
+	}
+	h := sha256.New()
+	stream := cipher.NewCTR(b, make([]byte, aes.BlockSize))
+	buf := make([]byte, 1000000)
+	for range *mb {
+		clear(buf)
+		stream.XORKeyStream(buf, buf)
+		h.Write(buf)
+		if _, err := w.Write(buf); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(hex.EncodeToString(h.Sum(nil)))
+}
+
+func sum(p string) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return err.Error()
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.CopyBuffer(struct{ io.Writer }{h}, struct{ io.Reader }{f}, make([]byte, 1<<20)); err != nil {
+		return err.Error()
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

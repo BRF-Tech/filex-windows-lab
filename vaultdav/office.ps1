@@ -24,14 +24,26 @@ try {
   $env:LAB_TAG | Set-Content $needles -Encoding utf8NoBOM
   StartLab
   StartMount
-  $so = Start-Process "$prog\soffice.exe" '--norestore --nologo --nofirststartwizard --nodefault --accept="socket,host=127.0.0.1,port=2002;urp;"' -PassThru
-  $ErrorActionPreference = 'Continue'
-  & "$prog\python.exe" "$PSScriptRoot\office.py" 'Y:' $addr "$Bin\labtool.exe" $needles @dirs 2>&1 | Tee-Object "$Out\office.log"
-  "office.py exited $LASTEXITCODE"
-  $ErrorActionPreference = 'Stop'
-  Get-Process soffice, soffice.bin -ErrorAction SilentlyContinue | Stop-Process -Force
-  Start-Sleep 5
-  Look 'LibreOffice ended by force with a changed document open'
+  # LibreOffice knows a drive that is a WebDAV folder and speaks to the server
+  # itself, past the WebClient service (its name is in the log's `agent`). W: is
+  # the same folder behind `subst`, where it does not see that: there Windows'
+  # client does the work.
+  subst W: Y:\
+  foreach ($drv in 'Y:', 'W:') {
+    "`n######## $drv"
+    [void](Invoke-WebRequest "http://127.0.0.1:18091/__mark?name=$([uri]::EscapeDataString("#### through $drv"))")
+    $so = Start-Process "$prog\soffice.exe" '--norestore --nologo --nofirststartwizard --nodefault --accept="socket,host=127.0.0.1,port=2002;urp;"' -PassThru
+    $ErrorActionPreference = 'Continue'
+    & "$prog\python.exe" "$PSScriptRoot\office.py" $drv $addr "$Bin\labtool.exe" $needles @dirs 2>&1 | Tee-Object "$Out\office.log" -Append
+    "office.py exited $LASTEXITCODE"
+    $ErrorActionPreference = 'Stop'
+    Get-Process soffice, soffice.bin -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep 5
+    Look "$drv LibreOffice ended by force with a changed document open"
+  }
+  "`n== who asked"
+  Requests 0 | Where-Object agent | Group-Object { "$($_.agent.Split(' ')[0]) $($_.method)" } | ForEach-Object { "   $($_.Count) $($_.Name)" }
+  subst W: /d
   "`n== every request"
   ShowRequests @(Requests 0)
   StopMount

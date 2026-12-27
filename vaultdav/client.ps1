@@ -13,64 +13,6 @@ sc.exe qc WebClient; sc.exe qtriggerinfo WebClient
 Get-ItemProperty $params | Format-List BasicAuthLevel, FileSizeLimitInBytes, FileAttributesLimitInBytes, SupportLocking, InternetServerTimeoutInSec, LocalServerTimeoutInSec, SendReceiveTimeoutInSec | Out-String
 Stop-Service WebClient -Force -ErrorAction SilentlyContinue
 
-# One document, opened and saved $Times times. Between saves the document stays
-# open for writing, as Word, Excel and PowerPoint keep it.
-function OfficeSaves([string]$Drive, [string]$Name, [string]$How, [int]$Times = 5, [int]$KB = 300) {
-  $d = "$Drive\$Name"; $lk = "$Drive\~`$$($Name.Substring(2))"
-  PutDirect $Name (Docx "$Name, as it was" $KB)
-  [void](Get-Item -LiteralPath $d)
-  $own = [W32]::Open($lk, ($rw -bor [W32]::DELETE), 1, [W32]::CREATE_NEW, ([W32]::HIDDEN -bor [W32]::DELETE_ON_CLOSE))
-  [W32]::Put($own, [byte[]]::new(162)); [W32]::Flush($own)
-  $h = [W32]::Open($d, $rw, 1, [W32]::OPEN_EXISTING, [W32]::NORMAL)
-  $first = [W32]::Take($h, 4); if ($first[0] -ne 0x50) { throw 'the document does not start with PK' }
-  $ok = 0; $said = @()
-  try {
-    foreach ($k in 1..$Times) {
-      $b = Docx "$Name, save $k" $KB
-      $t = [Diagnostics.Stopwatch]::StartNew()
-      try {
-        if ($How -eq 'in place') {
-          [W32]::Rewind($h); [W32]::Cut($h)
-          [W32]::Put($h, $b); [W32]::Flush($h)
-        } else {
-          $n = if ($How -eq 'renames') { "$Drive\~WRD{0:d4}.tmp" -f $k } else { "$Drive\{0:X8}" -f (0xA1B20000L + $k) }
-          $o = if ($How -eq 'renames') { "$Drive\~WRL{0:d4}.tmp" -f $k } else { "$Drive\{0:X8}.tmp" -f (0xC3D40000L + $k) }
-          $w = [W32]::Open($n, $rw, 0, [W32]::CREATE_NEW, [W32]::NORMAL)
-          [W32]::Put($w, $b); [W32]::Flush($w); [W32]::Close($w)
-          [W32]::Close($h); $h = [IntPtr]::Zero
-          if ($How -eq 'renames') { [W32]::Move($d, $o, 0); [W32]::Move($n, $d, 0); [W32]::Remove($o) }
-          else { [W32]::Replace($d, $n, $o); [W32]::Remove($o) }
-          $h = [W32]::Open($d, $rw, 1, [W32]::OPEN_EXISTING, [W32]::NORMAL)
-        }
-        $call = $t.ElapsedMilliseconds
-        $late = HoldsWithin $Name (Sha $b)
-        $expected[$Name] = Sha $b
-        $ok++; $said += "save ${k}: whole, calls $call ms, in the mount $late ms later"
-      } catch {
-        $said += "save ${k}: $($_.Exception.GetBaseException().Message)"
-        if ($h -eq [IntPtr]::Zero) { $h = [W32]::Open($d, $rw, 1, [W32]::OPEN_EXISTING, [W32]::NORMAL) }
-      }
-      Start-Sleep -Milliseconds 700
-    }
-  } finally { if ($h -ne [IntPtr]::Zero) { [W32]::Close($h) }; [W32]::Close($own) }
-  Start-Sleep 2
-  $again = Sha ([IO.File]::ReadAllBytes($d))
-  $said + "$ok of $Times saves whole; opened again through the drive: $(if ($again -eq $expected[$Name]) { 'the last save' } else { 'NOT the last save' })"
-  "owner file after closing: $((Dav HEAD (Split-Path $lk -Leaf) $null).status)"
-}
-
-# Reads $Path every half second until it is $Sum.
-function SeenAfter([string]$Path, [string]$Sum, [int]$Seconds = 150) {
-  $t = [Diagnostics.Stopwatch]::StartNew(); $n = 0
-  do {
-    $n++
-    $got = try { Sha ([IO.File]::ReadAllBytes($Path)) } catch { $_.Exception.GetBaseException().Message }
-    if ($got -eq $Sum) { return "$([math]::Round($t.Elapsed.TotalSeconds, 1)) s (reading no. $n)" }
-    Start-Sleep -Milliseconds 500
-  } while ($t.Elapsed.TotalSeconds -lt $Seconds)
-  "NOT within $Seconds s; the last answer: $got"
-}
-
 function BigFiles([string]$When, [int[]]$Sizes) {
   foreach ($mb in $Sizes) {
     $n = "big-$When-$mb.bin"; $b = RandomBytes ($mb * 1000000)
@@ -110,26 +52,6 @@ function BigFolders([string]$When, [int[]]$Sizes) {
   }
 }
 
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class Zones {
-  [ComImport, Guid("79EAC9EE-BAF9-11CE-8C82-00AA004BA90B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-  interface ISecurityManager {
-    [PreserveSig] int SetSecuritySite(IntPtr s);
-    [PreserveSig] int GetSecuritySite(out IntPtr s);
-    [PreserveSig] int MapUrlToZone([MarshalAs(UnmanagedType.LPWStr)] string url, out uint zone, uint flags);
-  }
-  [DllImport("urlmon")] static extern int CoInternetCreateSecurityManager(IntPtr sp, [MarshalAs(UnmanagedType.IUnknown)] out object m, uint r);
-  public static string Of(string url) {
-    object o; int hr = CoInternetCreateSecurityManager(IntPtr.Zero, out o, 0);
-    if (hr != 0) return "no security manager: 0x" + hr.ToString("x");
-    uint z; hr = ((ISecurityManager)o).MapUrlToZone(url, out z, 0);
-    string[] n = { "0 this computer", "1 local intranet", "2 trusted sites", "3 internet", "4 restricted" };
-    return hr != 0 ? "0x" + hr.ToString("x") : z < 5 ? n[z] : z.ToString();
-  }
-}
-'@
 function ShowZones {
   foreach ($u in 'C:\plan.docx', 'Z:\plan.docx', 'Y:\plan.docx', "file://127.0.0.1@$port/$secret/plan.docx", "\\127.0.0.1@$port\$secret\plan.docx", "http://127.0.0.1:$port/$secret/plan.docx", "http://localhost:$port/$secret/plan.docx") {
     "$([Zones]::Of($u))   $($u -replace $secret, '<secret>')"

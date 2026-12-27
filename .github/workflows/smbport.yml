@@ -1,0 +1,69 @@
+# Windows' SMB client on a server of the same computer, on another port than
+# 445: can an ordinary account map it, and what do files, documents, a slow
+# server and the disk look like (vaultdav/smb.ps1). A measurement: a refusal is
+# a result and does not fail the job.
+#
+# The server is github.com/tobychui/smbsrv (MIT) at a fixed commit, built and run
+# on the runner only.
+name: SMB on another port
+
+on:
+  push:
+    branches: [measure/vault-webdav]
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "0"
+  LIBREOFFICE: 26.8.4
+  SMBSRV: 985f4a1e473584a87320336c2ddde782f796d4b9
+
+jobs:
+  smb:
+    name: ${{ matrix.do }}, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm]
+        do: [connect, files, behave, slow, office, traces]
+        include:
+          - { os: windows-2025, do: connect }
+          - { os: windows-2022, do: old }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: smbd, labtool
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force C:\lab\bin | Out-Null
+          go build -trimpath -o C:\lab\bin\labtool.exe ./vaultdav/tool
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location vaultdav/smbd
+          go mod init smbd
+          go get "github.com/tobychui/smbsrv@$env:SMBSRV"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go mod tidy
+          go build -trimpath -o C:\lab\bin\smbd.exe .
+          exit $LASTEXITCODE
+      - name: LibreOffice
+        if: matrix.do == 'office'
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 5 --max-time 600 -o C:\lab\lo.msi "https://download.documentfoundation.org/libreoffice/stable/$env:LIBREOFFICE/win/aarch64/LibreOffice_$($env:LIBREOFFICE)_Win_aarch64.msi"
+          exit $LASTEXITCODE
+      - name: ${{ matrix.do }}
+        shell: pwsh
+        run: ./vaultdav/smb.ps1 -Bin C:\lab\bin -Out "$env:GITHUB_WORKSPACE\out" -Do ${{ matrix.do }} -Msi C:\lab\lo.msi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: smb-${{ matrix.do }}-${{ matrix.os }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
