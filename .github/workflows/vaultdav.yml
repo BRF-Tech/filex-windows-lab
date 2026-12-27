@@ -1,0 +1,115 @@
+# Windows' own WebDAV client on a mounted vault: a published filex, its own
+# `filex vault mount Z: --debug`, and what programs, the disk, the service and a
+# second user of the computer see of it. A measurement: a refusal is a result
+# and does not fail the job.
+#
+# GitHub's images have no Microsoft Office (the first job looks). LibreOffice is
+# measured for real; Office's order of file operations is made with the same
+# Win32 calls (vaultdav/client.ps1) and is not a measurement of Office.
+name: Vault over WebDAV
+
+on:
+  push:
+    branches: [measure/vault-webdav]
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "0"
+  FILEX_RELEASE: v0.75.0
+  LIBREOFFICE: 26.8.4
+
+jobs:
+  image:
+    name: Office and WebClient on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - shell: pwsh
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          foreach ($x in 'winword.exe', 'excel.exe', 'powerpnt.exe', 'soffice.exe') {
+            $p = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$x"
+            "${x}: $(if (Test-Path $p) { (Get-ItemProperty $p).'(default)' } else { 'not installed' })"
+          }
+          "ClickToRun: $(Test-Path 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration')"
+          $s = Get-Service WebClient -ErrorAction SilentlyContinue
+          if ($s) { "WebClient: $($s.Status), start $($s.StartType)" } else { 'no WebClient service' }
+          if (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) { "WebDAV-Redirector: $((Get-WindowsFeature WebDAV-Redirector).InstallState)" }
+          exit 0
+
+  measure:
+    name: ${{ matrix.what }}, windows-11-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [client, office, traces]
+    # Windows Server has no WebClient until a feature is installed and the
+    # computer restarted; this image is Windows 11.
+    runs-on: windows-11-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: filex, mkvault, labtool
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force C:\lab\bin | Out-Null
+          go build -trimpath -o C:\lab\bin\labtool.exe ./vaultdav/tool
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go build -C backend -trimpath -o C:\lab\bin\mkvault.exe ./cmd/mkvault
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release download $env:FILEX_RELEASE -R BRF-Tech/filex -p filex-windows-arm64.exe -p checksums.txt -D C:\lab\bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item C:\lab\bin\filex-windows-arm64.exe C:\lab\bin\filex.exe
+          "sha256 $((Get-FileHash C:\lab\bin\filex.exe).Hash.ToLower())"
+          C:\lab\bin\filex.exe --version
+      - name: LibreOffice
+        if: matrix.what == 'office'
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 5 --max-time 600 -o C:\lab\lo.msi "https://download.documentfoundation.org/libreoffice/stable/$env:LIBREOFFICE/win/aarch64/LibreOffice_$($env:LIBREOFFICE)_Win_aarch64.msi"
+          exit $LASTEXITCODE
+      - name: ${{ matrix.what }}
+        shell: pwsh
+        run: |
+          $more = @{}; if ('${{ matrix.what }}' -eq 'office') { $more.Msi = 'C:\lab\lo.msi' }
+          ./vaultdav/${{ matrix.what }}.ps1 -Bin C:\lab\bin -Out "$env:GITHUB_WORKSPACE\out" @more
+      - name: keep logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vaultdav-${{ matrix.what }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
+
+  smb:
+    name: SMB on another port, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - shell: pwsh
+        run: ./vaultdav/smb.ps1 -Out "$env:GITHUB_WORKSPACE\out"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: smb-${{ matrix.os }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
