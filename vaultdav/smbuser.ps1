@@ -37,6 +37,7 @@ try {
 
   switch ($Do) {
     'third' {
+      Say "with the password, to see that the server is there: $(Map 'X:' 'localhost' 4455)"; Off 'X:'
       foreach ($w in '""', 'wrongpassword1') { Say "net use with the password ${w}: $(Map 'X:' '127.0.0.1' 4455 $w)"; Off 'X:' }
       Say "without a user name: $(Run 'net use X: \\127.0.0.1\SHARE /TCPPORT:4455 /persistent:no < nul')"
       Say "guest: $(Run 'net use X: \\127.0.0.1\SHARE "" /user:guest /TCPPORT:4455 /persistent:no')"
@@ -68,28 +69,37 @@ try {
       Say "while it is gone: $(ReadsWithin 'S:\two.txt' 5)"
       Say "started on the same port: $(Ask 'serve 4455')"
       Say "the same drive reads: $(ReadsWithin 'S:\two.txt' 90)"
-      Say "stopped, started on another port: $(Ask 'halt 4455') $(Ask 'serve 4457')"
-      Say "S: to 4457 while the old mapping is there: $(Map 'S:' '127.0.0.1' 4457)"
       Off 'S:'
-      Say "S: to 4457 after net use /delete: $(Map 'S:' '127.0.0.1' 4457)"
-      Say "reads: $(ReadsWithin 'S:\two.txt' 60)"
-      Off 'S:'
-      Say '== what a persistent mapping keeps'
-      Say "persistent: $(Map 'P:' '127.0.0.1' 4457 $Pw '/persistent:yes')"
-      Say (Run 'reg query HKCU\Network\P')
-      Say "the workstation service restarted (not a restart of Windows): $(Ask 'workstation')"
-      Say "P: reads: $(ReadsWithin 'P:\two.txt' 60)"
-      Off 'P:'
-      Say '== policies'
-      foreach ($p in 'EnableAlternativePorts 0', 'BlockNTLM 1') {
-        $n = $p.Split(' ')[0]
-        Say "$(Ask "policy $p")"
-        Say "  net use at once: $(Map 'X:' '127.0.0.1' 4457)"; Off 'X:'
-        [void](Ask 'workstation'); Start-Sleep 3
-        Say "  net use after the workstation service restarted: $(Map 'X:' '127.0.0.1' 4457)"; Off 'X:'
-        [void](Ask "policy $n off"); [void](Ask 'workstation'); Start-Sleep 3
-        Say "  taken back: $(Map 'X:' '127.0.0.1' 4457)"; Off 'X:'
+    }
+    'reconnect' { # the server is gone and is started again on another port
+      function Until([scriptblock]$Body, [int]$Seconds) { # tried until it says exit 0
+        $t = [Diagnostics.Stopwatch]::StartNew(); $seen = @()
+        do { $r = & $Body; $k = ($r -replace ' \(\d+ ms\)', '').Substring(0, [math]::Min(90, ($r -replace ' \(\d+ ms\)', '').Length)); if ($seen -notcontains $k) { $seen += $k }; if ($r -like 'exit 0*') { return "worked after $([math]::Round($t.Elapsed.TotalSeconds, 1)) s; answers on the way: $($seen -join ' | ')" }; Start-Sleep 2 } while ($t.Elapsed.TotalSeconds -lt $Seconds)
+        "NOT within $Seconds s: $($seen -join ' | ')"
       }
+      [IO.File]::WriteAllText('C:\lab\share\two.txt', 'two')
+      Say "S: to 4455: $(Map 'S:' '127.0.0.1' 4455)"; Say "reads: $(ReadsWithin 'S:\two.txt' 5)"
+      Say '== unmapped first, then the server ends and starts on another port'
+      Off 'S:'; [void](Ask 'halt 4455'); [void](Ask 'serve 4457')
+      Say "S: to 4457: $(Until { Map 'S:' '127.0.0.1' 4457 } 180)"; Say "reads: $(ReadsWithin 'S:\two.txt' 60)"
+      Say '== the server dies under a mapped drive, starts on another port'
+      [void](Ask 'halt 4457'); [void](Ask 'serve 4458')
+      Say "S: before anything is done: $(ReadsWithin 'S:\two.txt' 5)"
+      Off 'S:'; Say "after net use /delete, the other name (localhost): $(Until { Map 'L:' 'localhost' 4458 } 180)"; Off 'L:'
+      Say "after net use /delete, the same name: $(Until { Map 'S:' '127.0.0.1' 4458 } 300)"; Say "reads: $(ReadsWithin 'S:\two.txt' 60)"
+      Off 'S:'
+      Say '== a persistent mapping, the workstation service restarted (not a restart of Windows)'
+      Say "P: $(Map 'P:' '127.0.0.1' 4458 $Pw '/persistent:yes')"; [void](Ask 'workstation')
+      Say "P: reads: $(ReadsWithin 'P:\two.txt' 60)"; Say "net use: $(Run 'net use')"
+      Off 'P:'; Say "P: again: $(Until { Map 'P:' '127.0.0.1' 4458 } 120)"; Off 'P:'
+    }
+    { $_ -in 'EnableAlternativePorts', 'BlockNTLM' } { # one policy, before the client was ever used
+      Say (Ask "policy $Do $(if ($Do -eq 'BlockNTLM') { 1 } else { 0 })"); [void](Ask 'workstation'); Start-Sleep 5
+      foreach ($i in 1, 2) { foreach ($h in '127.0.0.1', 'localhost') { Say "  ${h}: net use $(Map 'X:' $h 4455)"; Off 'X:' } }
+      Say "  New-SmbMapping: $(try { New-SmbMapping -LocalPath 'W:' -RemotePath '\\127.0.0.1\SHARE' -TcpPort 4455 -UserName 'lab' -Password $Pw -Persistent $false -ErrorAction Stop | Out-Null; 'OK' } catch { "$($_.Exception.HResult) $($_.Exception.Message)" })"; Off 'W:'
+      Say (Ask 'events')
+      [void](Ask "policy $Do off"); [void](Ask 'workstation'); Start-Sleep 5
+      Say "  taken back: $(Map 'X:' '127.0.0.1' 4455)"; Off 'X:'
     }
     default {
       . 'C:\lab\smb\common.ps1'
@@ -102,7 +112,7 @@ try {
       }
       function PutDirect([string]$Name, [byte[]]$Body) { [IO.File]::WriteAllBytes("C:\lab\share\$Name", $Body) }
       function Dav([string]$Method, [string]$Name) { [pscustomobject]@{ status = $(if (Test-Path -LiteralPath "C:\lab\share\$Name") { 'still there' } else { 'gone' }); body = [byte[]]::new(0) } }
-      Say "net use X: $(Map 'X:' '127.0.0.1' 4455)"
+      if ($Do -ne 'slow') { Say "net use X: $(Map 'X:' '127.0.0.1' 4455)" }
       switch ($Do) {
         'files' {
           foreach ($mb in 49, 51, 1000, 5000) {
@@ -155,7 +165,7 @@ try {
             $w = [IO.FileSystemWatcher]::new('X:\watched'); $w.NotifyFilter = 'FileName, LastWrite, Size'
             foreach ($e in 'Created', 'Changed', 'Deleted') { Register-ObjectEvent $w $e -SourceIdentifier $e }
             $w.EnableRaisingEvents = $true; Start-Sleep 1
-            $steps = @(@('Created', { [IO.File]::WriteAllText('C:\lab\share\watched\n.txt', 'a') }), @('Changed', { [IO.File]::WriteAllText('C:\lab\share\watched\n.txt', 'longer') }), @('Deleted', { [IO.File]::Delete('C:\lab\share\watched\n.txt') }))
+            $steps = @(@('Created', { [IO.File]::WriteAllText('C:\lab\share\watched\n.txt', 'a') }), @('Changed', { [IO.File]::WriteAllText('C:\lab\share\watched\n.txt', 'longer') }), @('Deleted', { [IO.File]::Delete('C:\lab\share\watched\n.txt') }), @('Created', { [IO.File]::WriteAllText('C:\lab\share\watched\second.txt', 'a') }))
             foreach ($s in $steps) { Get-Event | Remove-Event; $t = [Diagnostics.Stopwatch]::StartNew(); & $s[1]; $got = Wait-Event -SourceIdentifier $s[0] -Timeout 30; if ($got) { "$($s[0]) after $([math]::Round($t.Elapsed.TotalSeconds, 1)) s" } else { "$($s[0]): no notice in 30 s" }; Start-Sleep 5 }
             $w.Dispose()
           }

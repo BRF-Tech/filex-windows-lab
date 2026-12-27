@@ -34,7 +34,7 @@ function Admin([string]$What) {
       if ($Matches[2] -eq 'off') { Remove-ItemProperty $policy $Matches[1] -ErrorAction SilentlyContinue } else { [void](New-Item $policy -Force); Set-ItemProperty $policy $Matches[1] ([int]$Matches[2]) -Type DWord }
       "$($Matches[1]): $((Get-ItemProperty $policy -ErrorAction SilentlyContinue).($Matches[1]))"
     }
-    '^workstation$' { Restart-Service LanmanWorkstation -Force; "LanmanWorkstation: $((Get-Service LanmanWorkstation).Status)" }
+    '^workstation$' { Restart-Service LanmanWorkstation -Force -WarningAction SilentlyContinue; "LanmanWorkstation: $((Get-Service LanmanWorkstation).Status)" }
     '^scan (.+)$' {
       $dirs = 'C:\Windows\CSC', 'C:\Users\labother\AppData\Local\Temp', 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp', 'C:\Users\labother\AppData\Roaming\LibreOffice'
       $r = & "$Bin\labtool.exe" scan -label $Matches[1] -needles C:\lab\work\needles.txt @dirs | ConvertFrom-Json
@@ -72,11 +72,12 @@ if ($Do -eq 'office') {
   $i = Start-Process msiexec "/i `"$Msi`" /qn /norestart" -PassThru -Wait; "msiexec: $($i.ExitCode)"
 }
 if ($Do -ne 'old') { Serve 4455 "-capture $Out\capture"; Serve 4456 '-slow 180s' }
-$text = AsUser 'labother' 'C:\lab\smb\smbuser.ps1' "-Do $Do" 60
+$text = ''
 if ($Do -eq 'connect') {
   icacls C:\lab\smb /grant 'labthird:(OI)(CI)M' | Out-Null
-  $text += "`n#### another ordinary account, without the password`n" + (AsUser 'labthird' 'C:\lab\smb\smbuser.ps1' '-Do third' 5)
+  $text = "#### another ordinary account`n" + (AsUser 'labthird' 'C:\lab\smb\smbuser.ps1' '-Do third' 5) + "`n#### the account the drive is for`n"
 }
+$text += AsUser 'labother' 'C:\lab\smb\smbuser.ps1' "-Do $Do" 60
 $text
 if (Get-Command Get-MpThreatDetection -ErrorAction SilentlyContinue) { "Defender's detections: $(@(Get-MpThreatDetection -ErrorAction SilentlyContinue).Count)" }
 if ($Do -eq 'behave') { "`n--- what the server was asked for the first document"; Get-ChildItem "$Out\capture\*.log" -ErrorAction SilentlyContinue | ForEach-Object { Select-String -Path $_ -Pattern 'word-x|~WR' | Select-Object -First 90 | ForEach-Object Line } }

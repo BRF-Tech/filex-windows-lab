@@ -5,12 +5,13 @@
 #
 # GitHub's images have no Microsoft Office (the first job looks). LibreOffice is
 # measured for real; Office's order of file operations is made with the same
-# Win32 calls (vaultdav/client.ps1) and is not a measurement of Office.
+# Win32 calls (vaultdav/common.ps1) and is not a measurement of Office.
 name: Vault over WebDAV
 
 on:
   push:
     branches: [measure/vault-webdav]
+    paths: [vaultdav/client.ps1, vaultdav/other.ps1, vaultdav/office.ps1, vaultdav/traces.ps1]
 
 permissions:
   contents: read
