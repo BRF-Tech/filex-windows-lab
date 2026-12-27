@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [more, office]
+        what: [client, more, office, traces]
     # Windows Server has no WebClient until a feature is installed and the
     # computer restarted; this image is Windows 11.
     runs-on: windows-11-arm

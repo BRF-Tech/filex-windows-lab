@@ -10,6 +10,7 @@ name: SMB on another port
 on:
   push:
     branches: [measure/vault-webdav]
+    paths: [vaultdav/smb.ps1, vaultdav/smbuser.ps1, vaultdav/smbd/**]
 
 permissions:
   contents: read
@@ -26,7 +27,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-11-arm]
-        do: [office, behave]
+        do: [connect, reconnect, EnableAlternativePorts, BlockNTLM, files, behave, slow, office, traces]
+        include:
+          - { os: windows-2025, do: connect }
+          - { os: windows-2022, do: old }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
