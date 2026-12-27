@@ -28,7 +28,41 @@ jobs:
         run: |
           mkdir -p /Users/Shared/t && chmod 777 /Users/Shared/t
           (cd webdavlogin && go mod tidy && go vet . && go build -trimpath -o /Users/Shared/t/webdavlogin .)
-      - name: this account, English, everything
+      - name: this account, English
+        run: cd / && /Users/Shared/t/webdavlogin basic
+      - name: an account without a screen session
+        if: always()
+        timeout-minutes: 6
+        run: |
+          sudo sysadminctl -addUser plainuser -password "P-$(openssl rand -hex 12)" 2>&1 | tail -1
+          sudo createhomedir -c -u plainuser > /dev/null 2>&1 || true
+          launchctl print "gui/$(id -u plainuser)" > /dev/null 2>&1 && echo "it has a screen session" || echo "no screen session"
+          cd / && sudo -n -u plainuser -H /Users/Shared/t/webdavlogin basic
+      - name: the same account in Turkish and in German
+        if: always()
+        timeout-minutes: 6
+        run: |
+          cd /
+          for l in tr_TR de_DE; do
+            sudo -n -u plainuser -H defaults write -g AppleLanguages "(${l%_*})"
+            sudo -n -u plainuser -H defaults write -g AppleLocale "$l"
+            sudo -n -u plainuser -H env LANG=$l.UTF-8 LC_ALL=$l.UTF-8 /Users/Shared/t/webdavlogin basic
+          done
+      - name: the whole system in Turkish
+        if: always()
+        timeout-minutes: 6
+        run: |
+          cd /
+          sudo languagesetup -langspec tr 2>&1 | tail -1 || true
+          sudo defaults write /Library/Preferences/.GlobalPreferences AppleLanguages "(tr)"
+          defaults write -g AppleLanguages "(tr)"
+          LANG=tr_TR.UTF-8 LC_ALL=tr_TR.UTF-8 /Users/Shared/t/webdavlogin basic || r=1
+          sudo defaults delete /Library/Preferences/.GlobalPreferences AppleLanguages; defaults write -g AppleLanguages "(en)"
+          ls /System/Library/Filesystems/webdav.fs/Contents/Resources | head -40
+          exit ${r:-0}
+      - name: this account, English, everything, 10 idle minutes included
+        if: always()
+        timeout-minutes: 25
         run: cd / && LOGIN_OUT=/Users/Shared/t/login1 /Users/Shared/t/webdavlogin full
       - name: the system's log
         if: always()
@@ -41,28 +75,3 @@ jobs:
           done
           v=$(sed -n 2p /Users/Shared/t/login1)
           grep -vF grep /Users/Shared/t/log.txt | grep -F -- "$v" | sed "s/$v/<USER>/g" | cut -c1-300 | head -5 || true
-      - name: an account without a screen session
-        if: always()
-        run: |
-          sudo sysadminctl -addUser plainuser -password "P-$(openssl rand -hex 12)" 2>&1 | tail -1
-          sudo createhomedir -c -u plainuser > /dev/null 2>&1 || true
-          launchctl print "gui/$(id -u plainuser)" > /dev/null 2>&1 && echo "it has a screen session" || echo "no screen session"
-          cd / && sudo -n -u plainuser -H /Users/Shared/t/webdavlogin basic
-      - name: the same account in Turkish and in German
-        if: always()
-        run: |
-          cd /
-          for l in tr_TR de_DE; do
-            sudo -n -u plainuser -H defaults write -g AppleLanguages "(${l%_*})"
-            sudo -n -u plainuser -H defaults write -g AppleLocale "$l"
-            sudo -n -u plainuser -H env LANG=$l.UTF-8 LC_ALL=$l.UTF-8 /Users/Shared/t/webdavlogin basic
-          done
-      - name: the whole system in Turkish
-        if: always()
-        run: |
-          cd /
-          sudo languagesetup -langspec tr 2>&1 | tail -1 || true
-          sudo defaults write /Library/Preferences/.GlobalPreferences AppleLanguages "(tr)"
-          defaults write -g AppleLanguages "(tr)"
-          LANG=tr_TR.UTF-8 LC_ALL=tr_TR.UTF-8 /Users/Shared/t/webdavlogin basic
-          ls /System/Library/Filesystems/webdav.fs/Contents/Resources | head -40

@@ -296,7 +296,7 @@ func main() {
 		}
 	}
 	check("nothing in ~/Library", found == 0, found)
-	left, _ := run(20*time.Second, "/usr/bin/pgrep", "-lf", "webdavfs_agent")
+	left, _ := run(20*time.Second, "/usr/bin/pgrep", "-U", fmt.Sprint(os.Getuid()), "-lf", "webdavfs_agent")
 	check("no agent left", strings.TrimSpace(left) == "", s.hide(left))
 	// For the log search, which needs an administrator.
 	if p := os.Getenv("LOGIN_OUT"); p != "" {
