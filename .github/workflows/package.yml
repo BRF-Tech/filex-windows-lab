@@ -56,9 +56,11 @@ jobs:
           sum() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
           printf '%s' "$BUILD_SUM" | grep -q "$(sum $s.enc)" || { echo "another file"; exit 1; }
           printf '%s' "$KIT_SUM" | grep -q "$(sum kit.enc)" || { echo "another file"; exit 1; }
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BUILD_PW -in $s.enc | tar -xzf - -C "$b/bin"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BUILD_PW -in $s.enc -out b.txz
+          if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
+          $py -c "import tarfile; tarfile.open('b.txz').extractall(r'$(if [ "$RUNNER_OS" = Windows ]; then echo "C:/lab/bin"; else echo "$b/bin"; fi)')"
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:KIT_PW -in kit.enc | tar -xzf - -C "$b/kit"
-          rm $s.enc kit.enc
+          rm $s.enc kit.enc b.txz
           echo opened
       - name: what it needs
         if: matrix.job.need != ''
@@ -70,6 +72,8 @@ jobs:
           bash "$b/kit/need.sh" $NEED > "$b/out/need.txt" 2>&1 && echo ready
       - name: check
         timeout-minutes: 85
+        env:
+          GH_TOKEN: ${{ contains(matrix.job.need, 'release') && github.token || '' }}
         run: |
           if [ "$RUNNER_OS" = Windows ]; then b=/c/lab; else b=/Users/Shared/lab; fi
           bash "$b/kit/start.sh" 2> "$b/out/start.err"
