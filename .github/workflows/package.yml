@@ -1,0 +1,90 @@
+# Tries a build out on real Windows and macOS. The build and the scripts are
+# in a draft release, encrypted; only a dispatch starts it, and what a run
+# keeps is encrypted too.
+name: Package check
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Name of the build
+        required: true
+      kit:
+        description: Name of the scripts
+        required: true
+      jobs:
+        description: 'JSON list: {"os", "part", "via", "level", "need"}'
+        required: true
+
+permissions:
+  contents: write # a draft release is not shown to a token that only reads
+
+jobs:
+  check:
+    name: ${{ matrix.job.part }} ${{ matrix.job.via }} ${{ matrix.job.level }}, ${{ matrix.job.os }}
+    runs-on: ${{ matrix.job.os }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(inputs.jobs) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PART: ${{ matrix.job.part }}
+      VIA: ${{ matrix.job.via }}
+      LEVEL: ${{ matrix.job.level }}
+      NEED: ${{ matrix.job.need }}
+    steps:
+      - name: fetch and open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ inputs.build }}
+          KIT: ${{ inputs.kit }}
+          BUILD_PW: ${{ secrets[format('{0}_PW', inputs.build)] }}
+          BUILD_SUM: ${{ secrets[format('{0}_SUM', inputs.build)] }}
+          KIT_PW: ${{ secrets[format('{0}_PW', inputs.kit)] }}
+          KIT_SUM: ${{ secrets[format('{0}_SUM', inputs.kit)] }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then b=/c/lab; s=win; else b=/Users/Shared/lab; s=mac; fi
+          mkdir -p "$b/bin" "$b/kit" "$b/out" "$b/work"
+          cd "$RUNNER_TEMP"
+          gh release download "$BUILD" -R "$GITHUB_REPOSITORY" -p "$s.enc"
+          gh release download "$KIT" -R "$GITHUB_REPOSITORY" -p "kit.enc"
+          sum() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+          printf '%s' "$BUILD_SUM" | grep -q "$(sum $s.enc)" || { echo "another file"; exit 1; }
+          printf '%s' "$KIT_SUM" | grep -q "$(sum kit.enc)" || { echo "another file"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BUILD_PW -in $s.enc | tar -xzf - -C "$b/bin"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:KIT_PW -in kit.enc | tar -xzf - -C "$b/kit"
+          rm $s.enc kit.enc
+          echo opened
+      - name: what it needs
+        if: matrix.job.need != ''
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then b=/c/lab; else b=/Users/Shared/lab; fi
+          bash "$b/kit/need.sh" $NEED > "$b/out/need.txt" 2>&1 && echo ready
+      - name: check
+        timeout-minutes: 85
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then b=/c/lab; else b=/Users/Shared/lab; fi
+          bash "$b/kit/start.sh" 2> "$b/out/start.err"
+      - name: seal the logs
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then b=/c/lab; else b=/Users/Shared/lab; sudo chmod -R a+rX "$b/out"; fi
+          cd "$RUNNER_TEMP"
+          tar -czf logs.tgz -C "$b" out || true
+          openssl smime -encrypt -aes256 -binary -outform DER -in logs.tgz -out logs.enc "$b/kit/logs.pem"
+          rm logs.tgz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: logs-${{ matrix.job.part }}-${{ matrix.job.via }}-${{ matrix.job.level }}-${{ matrix.job.os }}
+          path: ${{ runner.temp }}/logs.enc
+          retention-days: 3
