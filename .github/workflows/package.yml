@@ -2,6 +2,7 @@
 # in a draft release, encrypted; only a dispatch starts it, and what a run
 # keeps is encrypted too.
 name: Package check
+run-name: Package check (${{ inputs.mode }})
 
 on:
   workflow_dispatch:
@@ -15,6 +16,11 @@ on:
       jobs:
         description: 'JSON list: {"os", "part", "via", "level", "need"}'
         required: true
+      mode:
+        description: 'probe: what fails is reported and the run stays green. accept: anything that fails fails the run'
+        type: choice
+        options: [probe, accept]
+        default: probe
 
 permissions:
   contents: write # a draft release is not shown to a token that only reads
@@ -74,9 +80,36 @@ jobs:
         timeout-minutes: 85
         env:
           GH_TOKEN: ${{ contains(matrix.job.need, 'release') && github.token || '' }}
+          MODE: ${{ inputs.mode }}
         run: |
           if [ "$RUNNER_OS" = Windows ]; then b=/c/lab; else b=/Users/Shared/lab; fi
-          bash "$b/kit/start.sh" 2> "$b/out/start.err"
+          said="$RUNNER_TEMP/said.txt"
+          set +e
+          bash "$b/kit/start.sh" 2> "$b/out/start.err" | tee "$said"
+          rc=${PIPESTATUS[0]}
+          set -e
+          count() { grep -cE "^($1)  " "$said" || true; }
+          passed=$(count PASS); failed=$(count 'FAIL|HUNG'); skipped=$(count SKIP)
+          # What has to work before anything is tried: never a finding
+          broken=$(grep -cE '^(FAIL|HUNG)  (the server and its folder|the account)( |$)' "$said" || true)
+          {
+            echo "### $MODE: $passed passed, $failed failed, $skipped skipped"
+            grep -E '^(FAIL|HUNG)  ' "$said" | sed 's/^/- /' || true
+          } | tee "$b/out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "$MODE: $passed passed, $failed failed, $skipped skipped"
+          if [ "$broken" != 0 ] || [ $((passed + failed)) = 0 ] || { [ "$rc" != 0 ] && [ "$failed" = 0 ]; }; then
+            echo "::error::The run itself did not work (exit $rc), so it says nothing about the package"
+            exit 1
+          fi
+          if [ "$failed" != 0 ]; then
+            if [ "$MODE" = probe ]; then
+              echo "::warning::$failed failed. A probe stays green; an accept run would not"
+            else
+              echo "::error::$failed failed"
+              exit 1
+            fi
+          fi
+          [ "$rc" = 0 ] || [ "$MODE" = probe ]
       - name: seal the logs
         if: always()
         run: |
