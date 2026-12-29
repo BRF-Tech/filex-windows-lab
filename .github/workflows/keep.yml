@@ -10,8 +10,9 @@
 # the server, its accounts and their passwords are made up by keep.ps1 for
 # the job and end with the runner.
 #
-#   gh workflow run keep.yml -R BRF-Tech/filex-windows-lab -f ref=v0.71.0
+#   gh workflow run keep.yml -R BRF-Tech/filex-windows-lab -f ref=v0.71.0 [-f mode=accept]
 name: Desktop keep e2e
+run-name: Desktop keep e2e (${{ inputs.mode || 'probe' }})
 
 on:
   workflow_dispatch:
@@ -20,6 +21,11 @@ on:
         description: "The BRF-Tech/filex ref to test: a tag (v1.2.3), a branch or a commit."
         type: string
         required: true
+      mode:
+        description: "probe: what fails is reported and the run stays green. accept: anything that fails fails the run"
+        type: choice
+        options: [probe, accept]
+        default: probe
   push:
     branches: [main]
     paths:
@@ -92,7 +98,23 @@ jobs:
       - name: keep-e2e
         shell: pwsh
         timeout-minutes: 30
-        run: ./lab/keep.ps1 -Filex "$env:GITHUB_WORKSPACE\filex" -Choice ${{ matrix.choice }} -Out "$env:GITHUB_WORKSPACE\out" -Root2Base "$env:RUNNER_TEMP\keeproot2"
+        env:
+          MODE: ${{ inputs.mode || 'probe' }}
+        run: |
+          $out = "$env:GITHUB_WORKSPACE\out"
+          ./lab/keep.ps1 -Filex "$env:GITHUB_WORKSPACE\filex" -Choice ${{ matrix.choice }} -Out $out -Root2Base "$env:RUNNER_TEMP\keeproot2"
+          $rc = $LASTEXITCODE
+          $said = if (Test-Path "$out\summary.md") { Get-Content -Raw "$out\summary.md" } else { '' }
+          if ($said -notmatch '(\d+) PASS, (\d+) FAIL') { "::error::The run itself did not work (exit $rc), so it says nothing about filex"; exit 1 }
+          $passed = [int]$Matches[1]; $failed = [int]$Matches[2]
+          $line = "${env:MODE}: $passed passed, $failed failed"
+          $line
+          $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $line | Out-File -FilePath "$out\verdict.txt" -Encoding utf8
+          if ($passed + $failed -eq 0 -or ($rc -ne 0 -and $failed -eq 0)) { "::error::The run itself did not work (exit $rc), so it says nothing about filex"; exit 1 }
+          if ($failed -gt 0 -and $env:MODE -ne 'probe') { "::error::$failed failed"; exit 1 }
+          if ($failed -gt 0) { "::warning::$failed failed. A probe stays green; an accept run would not" }
+          exit 0
       - name: Keep what it printed
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
