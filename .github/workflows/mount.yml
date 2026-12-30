@@ -16,8 +16,6 @@ name: filex mount
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, mount]
 
 permissions:
   contents: read

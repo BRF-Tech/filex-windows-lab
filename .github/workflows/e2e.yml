@@ -12,8 +12,6 @@ name: Files On-Demand e2e
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 permissions:
   contents: read

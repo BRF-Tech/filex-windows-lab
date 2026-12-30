@@ -15,8 +15,6 @@ name: Files On-Demand spike
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 permissions:
   contents: read

@@ -29,8 +29,6 @@ on:
         description: A commit on BRF-Tech/filex's main to build and measure (all 40 characters). Not with release
         required: false
         default: ""
-  push:
-    branches: [main, webdav-client]
 
 permissions:
   contents: read
